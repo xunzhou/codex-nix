@@ -31,6 +31,10 @@ class ProbeTests(unittest.TestCase):
             target = self.repo / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / path, target)
+        manifest = self.repo / 'build.json'
+        config = json.loads(manifest.read_text())
+        config['default_version'] = '0.172.0'
+        manifest.write_text(json.dumps(config))
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         gh = self.bin / 'gh'
