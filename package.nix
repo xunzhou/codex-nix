@@ -120,7 +120,8 @@ let
   releaseDeps = dependencySeed "release";
   testDeps = dependencySeed "ci-test";
   published = base.overrideAttrs (old: {
-    patches = map (name: ./patches + "/${name}") recipe.patches;
+    patches = map (name: ./patches + "/${name}") recipe.patches
+      ++ lib.optional (version == "0.174.0") ./patches/rust-1.95-0.174.0.patch;
     postConfigure = lib.optionalString useDependencyCache ''
       set -o pipefail
       mkdir -p target
