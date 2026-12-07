@@ -1,0 +1,79 @@
+diff --git a/codex-rs/core/src/context/world_state/top_level_tools.rs b/codex-rs/core/src/context/world_state/top_level_tools.rs
+index a35700cb3a2c4f3361d99f7ec74a58c7e00fe587..6828fac4efc7d4b7b65fe07aa7807ef1809fd8cd 100644
+--- a/codex-rs/core/src/context/world_state/top_level_tools.rs
++++ b/codex-rs/core/src/context/world_state/top_level_tools.rs
+@@ -496,7 +496,7 @@ impl TopLevelToolsState {
+ pub(crate) struct IncrementalToolsUpdate<'a>(pub(crate) Cow<'a, str>);
+ 
+ impl IncrementalToolsUpdate<'_> {
+-    pub(crate) const KIND: &str = "tools.incremental_update";
++    pub(crate) const KIND: &'static str = "tools.incremental_update";
+ }
+ 
+ impl ContextualUserFragment for IncrementalToolsUpdate<'_> {
+diff --git a/codex-rs/feedback/src/lib.rs b/codex-rs/feedback/src/lib.rs
+index 5bcf4b06fee051071e2cb8573aa4551ac68ed621..82cb31344d6ed4f391ac2b286d1bc507a160c27b 100644
+--- a/codex-rs/feedback/src/lib.rs
++++ b/codex-rs/feedback/src/lib.rs
+@@ -375,7 +375,8 @@ impl RingBuffer {
+             return;
+         }
+ 
+-        self.buf.retain_back(self.max - data.len());
++        let excess = self.buf.len().saturating_sub(self.max - data.len());
++        self.buf.drain(..excess);
+         self.buf.extend(data.iter().copied());
+     }
+ 
+diff --git a/codex-rs/tui/src/markdown_render/local_links.rs b/codex-rs/tui/src/markdown_render/local_links.rs
+index 05cd2f8fe02c02289f5c9a8c33b0bd4f80072fa8..6139d0ff4e35323dbaf1c21ae2077d9c9e4abdd5 100644
+--- a/codex-rs/tui/src/markdown_render/local_links.rs
++++ b/codex-rs/tui/src/markdown_render/local_links.rs
+@@ -147,7 +147,7 @@ pub(crate) fn sidebar_file_link(destination: &str) -> Option<FileLink> {
+ pub(super) fn bare_file_ranges<'a>(
+     text: &'a str,
+     prefix: &str,
+-) -> impl Iterator<Item = (std::range::Range<usize>, FileLink)> + 'a {
++) -> impl Iterator<Item = (std::ops::Range<usize>, FileLink)> + 'a {
+     // A formatting boundary may split a path or URL (e.g. src/__tests__/file.ts).
+     // Only start a link on a complete token, including one enclosed in emphasis.
+     let prefix = prefix.strip_suffix('\\').unwrap_or(prefix);
+@@ -159,7 +159,7 @@ pub(super) fn bare_file_ranges<'a>(
+             ch.is_whitespace() || matches!(ch, '(' | '[' | '<' | '|' | '>' | '"' | '\'')
+         });
+     text.split_whitespace().filter_map(move |token| {
+-        if !at_boundary && text.substr_range(token)?.start == 0 {
++        if !at_boundary && std::ptr::eq(text.as_ptr(), token.as_ptr()) {
+             return None;
+         }
+         let token =
+@@ -196,7 +196,9 @@ pub(super) fn bare_file_ranges<'a>(
+         {
+             return None;
+         }
+-        Some((text.substr_range(candidate)?, link))
++        // The token and its trimmed candidate are slices of the original text.
++        let start = candidate.as_ptr().addr() - text.as_ptr().addr();
++        Some((start..start + candidate.len(), link))
+     })
+ }
+ 
+diff --git a/codex-rs/tui/src/markdown_render/web_links.rs b/codex-rs/tui/src/markdown_render/web_links.rs
+index cc271933ac12a4fa399dd9150129b3aef26b5087..5823c5f2c335983ef84420f22d3f14977f667cc6 100644
+--- a/codex-rs/tui/src/markdown_render/web_links.rs
++++ b/codex-rs/tui/src/markdown_render/web_links.rs
+@@ -31,11 +31,12 @@ pub(super) fn style_bare_links(
+     let mut previous_byte = 0;
+     let mut previous_column = 0;
+     for (range, file) in super::local_links::bare_file_ranges(text, prefix) {
+-        if !is_hidden_destination(&text[range]) {
++        let destination = &text[range.start..range.end];
++        if !is_hidden_destination(destination) {
+             continue;
+         }
+         let start = previous_column + source_text_width(&text[previous_byte..range.start]);
+-        let end = start + source_text_width(&text[range]);
++        let end = start + source_text_width(destination);
+         previous_byte = range.end;
+         previous_column = end;
+         let mut link = TerminalHyperlink::document(start..end, file);
