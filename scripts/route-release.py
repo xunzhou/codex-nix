@@ -115,7 +115,48 @@ def available(runner):
             and 'release-build' in labels)
 
 
-def monitor(api, run_id, clock=time.monotonic, sleep=time.sleep):
+def recoverable_failure(job):
+    """Accept only a positively identified failure before any candidate build."""
+    steps = job['steps']
+    if any(step.get('status') != 'completed' or step['conclusion'] not in ('success', 'skipped', 'failure')
+           for step in steps):
+        return False
+    failures = [step['name'] for step in steps if step['conclusion'] == 'failure']
+    if failures == ['Download candidate']:
+        expected = {'Download candidate': 'failure', 'Verify trusted base': 'success'}
+    elif failures == ['Checkout candidate source']:
+        expected = {'Checkout candidate source': 'failure', 'Verify trusted base': 'skipped',
+                    'Allow hosted recovery': 'success'}
+    else:
+        return False
+    expected.update({'Restore candidate': 'skipped', 'Build candidate': 'skipped'})
+    return all([step['conclusion'] for step in steps if step['name'] == name] == [conclusion]
+               for name, conclusion in expected.items())
+
+
+def completed_result(api, run_id, title, job):
+    if job['conclusion'] != 'success':
+        if job['conclusion'] != 'failure' or not recoverable_failure(job):
+            raise IntegrityError('Build ended without a recoverable result.')
+    # The job endpoint is pinned to attempt 1. Also check the current run: an
+    # operator may have already started another attempt of that same run.
+    run = api.request(f'/actions/runs/{run_id}')
+    if not isinstance(run, dict):
+        raise Indeterminate('Invalid build run snapshot.')
+    identities = ((run.get('id'), run_id), (run.get('run_attempt'), 1),
+                  (job.get('run_id'), run_id), (job.get('run_attempt'), 1))
+    if run.get('display_title') != title or any(type(value) is not int or value != expected
+                                                for value, expected in identities):
+        raise Indeterminate('Build identity could not be verified.')
+    if run.get('status') != 'completed' or run.get('conclusion') != job['conclusion']:
+        raise Indeterminate('Build completion could not be verified.')
+    if job['conclusion'] == 'success':
+        return run_id
+    print('::notice::Build stopped before compilation. Continuing on the hosted runner.')
+    return 0
+
+
+def monitor(api, run_id, title, clock=time.monotonic, sleep=time.sleep):
     start = clock()
     offline_since = None
     uncertain_since = None
@@ -124,11 +165,18 @@ def monitor(api, run_id, clock=time.monotonic, sleep=time.sleep):
             job = build_job(api.request(f'/actions/runs/{run_id}/attempts/1/jobs'))
             if job is None:
                 run = api.request(f'/actions/runs/{run_id}')
-                if not isinstance(run, dict) or run.get('status') not in ('queued', 'in_progress', 'completed'):
-                    raise Indeterminate('Invalid build run snapshot.')
-                if run['status'] == 'completed':
+                if isinstance(run, dict) and run.get('status') == 'completed':
                     raise IntegrityError('Build workflow completed without its expected job.')
                 raise Indeterminate('Build job not yet observable.')
+            if job['status'] == 'completed':
+                if not job['runner_id']:
+                    raise IntegrityError('Build ended before assignment.')
+                return completed_result(api, run_id, title, job)
+            if job['status'] == 'in_progress' and job['runner_id']:
+                runner = next((r for r in api.runners() if r['id'] == job['runner_id']), None)
+                offline = runner is None or runner['status'] == 'offline'
+            else:
+                offline = False
         except (Indeterminate, Unavailable):
             if uncertain_since is None:
                 uncertain_since = clock()
@@ -138,51 +186,35 @@ def monitor(api, run_id, clock=time.monotonic, sleep=time.sleep):
             sleep(10)
             continue
         uncertain_since = None
-        if not job.get('runner_id') or job['status'] == 'queued':
-            if job and job['status'] == 'completed':
-                raise IntegrityError('Build ended before assignment.')
-            if clock() - start >= 120:
-                raise Unavailable()
+        if (job['status'] == 'queued' or not job['runner_id']) and clock() - start >= 120:
+            raise Indeterminate('Build assignment is unresolved.')
+        if offline:
+            if offline_since is None:
+                offline_since = clock()
+            if clock() - offline_since >= 90:
+                raise Indeterminate('Build completion is unresolved.')
         else:
-            if job['status'] == 'completed' and job['conclusion'] == 'success':
-                return
-            failed_steps = [s['name'] for s in job['steps'] if s['conclusion'] == 'failure']
-            if failed_steps == ['Download candidate']:
-                raise Unavailable()
-            if failed_steps:
-                raise IntegrityError('Candidate validation or build failed.')
-            runner = next((r for r in api.runners() if r['id'] == job['runner_id']), None)
-            offline = runner is None or runner['status'] == 'offline'
-            if job['status'] == 'completed':
-                if offline and job['conclusion'] == 'failure':
-                    raise Unavailable()
-                raise IntegrityError('Build ended without a successful result.')
-            if offline:
-                if offline_since is None:
-                    offline_since = clock()
-                if clock() - offline_since >= 90:
-                    raise Unavailable()
-            else:
-                offline_since = None
+            offline_since = None
         sleep(10)
 
 
 def select(api, inputs):
     if not any(available(runner) for runner in api.runners()):
         return 0
-    reply = api.request('/actions/workflows/release-build.yml/dispatches',
-                        {'ref': 'main', 'return_run_details': True, 'inputs': inputs})
-    run_id = reply.get('workflow_run_id')
-    if type(run_id) is not int or run_id < 1:
-        raise Unavailable()
+    title = f"Source {inputs['source_run_id']} attempt {inputs['source_attempt']}"
     try:
-        monitor(api, run_id)
-    except Indeterminate:
-        raise
-    except BaseException:
+        reply = api.request('/actions/workflows/release-build.yml/dispatches',
+                            {'ref': 'main', 'return_run_details': True, 'inputs': inputs})
+    except Unavailable:
+        raise Indeterminate('Dispatch acknowledgment is unresolved.') from None
+    run_id = reply.get('workflow_run_id') if isinstance(reply, dict) else None
+    if type(run_id) is not int or run_id < 1:
+        raise Indeterminate('Dispatch acknowledgment is unresolved.')
+    try:
+        return monitor(api, run_id, title)
+    except (KeyboardInterrupt, SystemExit):
         api.cancel(run_id)
         raise
-    return run_id
 
 
 def unpack(path, kind, directory, version):
@@ -236,6 +268,7 @@ def main(mode):
                 api = Actions(env['BUILD_REPOSITORY'], env['BUILD_DISPATCH_TOKEN'])
                 inputs = {key: env[key.upper()] for key in
                           ('source_run_id', 'source_base', 'source_sha', 'bundle_sha256', 'version')}
+                inputs['source_attempt'] = env['GITHUB_RUN_ATTEMPT']
                 run_id = select(api, inputs)
             except Unavailable:
                 print('::notice::Build service unavailable. Using the hosted build.')

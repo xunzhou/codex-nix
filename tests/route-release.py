@@ -22,17 +22,20 @@ def runner(status='online', busy=False, enabled=True):
     return dict(id=5, status=status, busy=busy, labels=[{'name': name} for name in labels])
 
 
-def check_job(job, status='online'):
-    api = Mock()
-    api.request.return_value = {'jobs': [dict(name='build', runner_id=5, steps=[], **job)]}
-    api.runners.return_value = [runner(status=status, busy=True)]
-    elapsed = 0
+def job(status='completed', conclusion='success', steps=(), **changes):
+    return {'id': 55, 'run_id': 12, 'run_attempt': 1, 'name': 'build', 'runner_id': 5,
+            'status': status, 'conclusion': conclusion, 'steps': list(steps), **changes}
 
-    def advance(seconds):
-        nonlocal elapsed
-        elapsed += seconds
 
-    route.monitor(api, 10, clock=lambda: elapsed, sleep=advance)
+def run(**changes):
+    return {'id': 12, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'success',
+            'display_title': 'Source 42 attempt 2', **changes}
+
+
+def checkout_steps():
+    return [dict(name=name, status='completed', conclusion=conclusion) for name, conclusion in (
+        ('Checkout candidate source', 'failure'), ('Allow hosted recovery', 'success'),
+        ('Verify trusted base', 'skipped'), ('Restore candidate', 'skipped'), ('Build candidate', 'skipped'))]
 
 
 class RoutingTests(unittest.TestCase):
@@ -44,52 +47,28 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(route.select(api, {}), 0)
             api.request.assert_not_called()
 
-    def test_queue_race_and_running_disconnect(self):
-        with self.assertRaises(route.Unavailable):
-            check_job({'status': 'queued'})
-        with self.assertRaises(route.Unavailable):
-            check_job({'status': 'in_progress'}, 'offline')
-
-    def test_preserves_failures(self):
-        for conclusion in ('failure', 'cancelled', 'timed_out'):
-            with self.assertRaises(route.IntegrityError):
-                check_job({'status': 'completed', 'conclusion': conclusion})
-        check_job({'status': 'completed', 'conclusion': 'success'})
-        with self.assertRaises(route.Unavailable):
-            check_job({'status': 'completed', 'conclusion': 'failure'}, 'offline')
-
-    def test_failed_build_step_survives_offline_status(self):
+    def run_selection(self, snapshots, *, runs=None, dispatch=None, runners=None, error=None, result=12):
         api = Mock()
-        api.request.return_value = {'jobs': [dict(name='build', runner_id=5, status='completed',
-            conclusion='failure', steps=[{'name': 'Compile', 'conclusion': 'failure'}])]}
-        with self.assertRaises(route.IntegrityError):
-            route.monitor(api, 10)
-        api.runners.assert_not_called()
-
-    def test_cancels_exact_attempt_when_monitor_loses_runner_or_parent_stops(self):
-        for error in (route.Unavailable, KeyboardInterrupt):
-            api = Mock()
+        if runners is None:
             api.runners.return_value = [runner()]
-            api.request.return_value = {'workflow_run_id': 12}
-            with patch.object(route, 'monitor', side_effect=error), self.assertRaises(error):
-                route.select(api, {})
-            api.cancel.assert_called_once_with(12)
-
-    def run_selection(self, snapshots, *, error=None):
-        api = Mock()
-        api.runners.return_value = [runner()]
-        polls = iter(snapshots)
-        last = snapshots[-1]
+        else:
+            api.runners.side_effect = runners
+        def pop(values):
+            value = values.pop(0) if len(values) > 1 else values[0]
+            if isinstance(value, BaseException):
+                raise value
+            return value
+        if runs is None:
+            runs = [run()]
         def request(path, body=None):
             if path.endswith('/dispatches'):
-                return {'workflow_run_id': 12}
-            if path.endswith('/jobs'):
-                value = next(polls, last)
-                if isinstance(value, Exception):
-                    raise value
-                return value
+                self.assertEqual(body['inputs']['source_attempt'], '2')
+                self.assertEqual(body['inputs']['source_run_id'], '42')
+                return pop([{'workflow_run_id': 12} if dispatch is None else dispatch])
+            if path == '/actions/runs/12/attempts/1/jobs':
+                return pop(snapshots)
             if path == '/actions/runs/12':
-                return {'status': 'in_progress'}
+                return pop(runs)
             self.fail('Unexpected request: ' + path)
         api.request.side_effect = request
         elapsed = 0
@@ -97,12 +76,12 @@ class RoutingTests(unittest.TestCase):
             nonlocal elapsed
             elapsed += seconds
         monitor = route.monitor
-        def observed(client, run_id):
-            return monitor(client, run_id, clock=lambda: elapsed, sleep=advance)
+        def observed(client, run_id, title):
+            return monitor(client, run_id, title, clock=lambda: elapsed, sleep=advance)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'outputs'
             env = dict(BUILD_REPOSITORY='example/builder', BUILD_DISPATCH_TOKEN='fixture',
-                       SOURCE_RUN_ID='42', SOURCE_BASE=SHA, SOURCE_SHA=SHA,
+                       SOURCE_RUN_ID='42', SOURCE_BASE=SHA, SOURCE_SHA=SHA, GITHUB_RUN_ATTEMPT='2',
                        BUNDLE_SHA256='b' * 64, VERSION=VERSION, GITHUB_OUTPUT=str(output))
             with patch.dict(route.os.environ, env), patch.object(route, 'Actions', return_value=api), \
                     patch.object(route, 'monitor', side_effect=observed):
@@ -112,45 +91,93 @@ class RoutingTests(unittest.TestCase):
                     self.assertFalse(output.exists())
                 else:
                     route.main('select')
-                    self.assertEqual(output.read_text(), 'run_id=12\n')
+                    self.assertEqual(output.read_text(), f'run_id={result}\n')
         self.assertEqual(sum(c.args[0].endswith('/dispatches') for c in api.request.call_args_list), 1)
         api.cancel.assert_not_called()
         return elapsed
 
-    def test_null_before_valid_build_waits_for_trustworthy_snapshot(self):
-        job = dict(name='build', runner_id=5, status='completed', conclusion='success', steps=[])
-        elapsed = self.run_selection([{'jobs': [None, job]}, {'jobs': [job]}])
-        self.assertEqual(elapsed, 10)
+    def test_verified_terminal_checkout_failure_selects_hosted_once(self):
+        failed = job(conclusion='failure', steps=checkout_steps())
+        running = dict(failed, status='in_progress', conclusion=None)
+        self.assertEqual(self.run_selection([{'jobs': [running]}, {'jobs': [failed]}], result=0,
+                         runs=[run(status='in_progress', conclusion=None), run(conclusion='failure')]), 20)
+
+    def test_candidate_download_only_can_recover_after_terminal_failure(self):
+        steps = checkout_steps()
+        steps[0]['conclusion'] = 'success'
+        steps[1]['conclusion'] = 'skipped'
+        steps[2]['conclusion'] = 'success'
+        steps.append(dict(name='Download candidate', status='completed', conclusion='failure'))
+        self.run_selection([{'jobs': [job(conclusion='failure', steps=steps)]}],
+                           runs=[run(conclusion='failure')], result=0)
+
+    def test_terminal_unclassified_or_mixed_failures_stop(self):
+        for index in range(len(checkout_steps())):
+            for change in ({'conclusion': 'cancelled'}, {'status': 'in_progress'}, {'name': 'Other'}):
+                steps = checkout_steps()
+                steps[index].update(change)
+                self.run_selection([{'jobs': [job(conclusion='failure', steps=steps)]}],
+                                   error=route.IntegrityError)
+        for name in ('Build candidate', 'Verify trusted base', 'Restore candidate', 'Download candidate'):
+            steps = checkout_steps() + [dict(name=name, status='completed', conclusion='failure')]
+            self.run_selection([{'jobs': [job(conclusion='failure', steps=steps)]}], error=route.IntegrityError)
+        for conclusion in ('failure', 'cancelled', 'timed_out'):
+            self.run_selection([{'jobs': [job(conclusion=conclusion)]}], error=route.IntegrityError)
+
+    def test_unverified_workflow_or_job_identity_never_falls_back(self):
+        failed = job(conclusion='failure', steps=checkout_steps())
+        for change in ({'id': 13}, {'run_attempt': 2}, {'display_title': 'Source 42 attempt 1'},
+                       {'status': 'in_progress'}, {'conclusion': 'success'}):
+            snapshot = run(**({'conclusion': 'failure'} | change))
+            self.run_selection([{'jobs': [failed]}], runs=[snapshot], error=route.Indeterminate)
+        for change in ({'run_id': 13}, {'run_attempt': 2}):
+            self.run_selection([{'jobs': [dict(failed, **change)]}], runs=[run(conclusion='failure')],
+                               error=route.Indeterminate)
+
+    def test_ambiguous_dispatch_never_emits_hosted_selection(self):
+        for response in (route.Unavailable(), {}, [], {'workflow_run_id': False}, {'workflow_run_id': 0}):
+            self.run_selection([], dispatch=response, error=route.Indeterminate)
+
+    def test_unassigned_or_disconnected_build_never_falls_back(self):
+        self.assertEqual(self.run_selection([{'jobs': [job(status='queued', conclusion=None)]}],
+                                            error=route.Indeterminate), 120)
+        running = {'jobs': [job(status='in_progress', conclusion=None)]}
+        self.assertEqual(self.run_selection([running], runners=[[runner()]] + [[runner('offline')]] * 10,
+                                            error=route.Indeterminate), 90)
+        self.assertEqual(self.run_selection([running], runners=[[runner()]] + [route.Unavailable()] * 13,
+                                            error=route.Indeterminate), 120)
+
+    def test_cancels_selected_build_when_parent_stops(self):
+        api = Mock()
+        api.runners.return_value = [runner()]
+        api.request.return_value = {'workflow_run_id': 12}
+        with patch.object(route, 'monitor', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            route.select(api, dict(source_run_id='42', source_attempt='2'))
+        api.cancel.assert_called_once_with(12)
 
     def test_incomplete_snapshots_then_valid_build_do_not_cancel_or_redispatch(self):
-        job = dict(name='build', runner_id=5, status='completed', conclusion='success', steps=[])
         self.assertEqual(self.run_selection([
-            {'jobs': [None]}, {'jobs': []}, {'jobs': [job], 'total_count': 2},
-            {'jobs': [job], 'total_count': 1}]), 30)
+            {'jobs': [None]}, {'jobs': []}, {'jobs': [job()], 'total_count': 2}, {'jobs': [job()]}],
+            runs=[run(status='in_progress', conclusion=None), run()]), 30)
 
     def test_persistent_untrustworthy_snapshot_never_falls_back(self):
         for snapshot in (route.Unavailable(), None, {}, {'jobs': None}, {'jobs': [None]}, {'jobs': []},
                          {'jobs': [{'name': 'build', 'status': 'completed', 'conclusion': 'success'}]}):
             with self.subTest(snapshot=snapshot):
-                self.assertEqual(self.run_selection([snapshot], error=route.Indeterminate), 120)
+                self.assertEqual(self.run_selection([snapshot], runs=[run(status='in_progress', conclusion=None)],
+                                                    error=route.Indeterminate), 120)
 
     def test_transient_observation_error_recovers_without_fallback(self):
-        job = dict(name='build', runner_id=5, status='completed', conclusion='success', steps=[])
-        self.assertEqual(self.run_selection([route.Unavailable(), {'jobs': [job]}]), 10)
+        self.assertEqual(self.run_selection([route.Unavailable(), {'jobs': [job()]}]), 10)
 
     def test_assigned_build_is_not_cancelled_after_snapshot_loss(self):
-        running = dict(name='build', runner_id=5, status='in_progress', steps=[])
+        running = job(status='in_progress', conclusion=None)
         self.assertEqual(self.run_selection([{'jobs': [running]}, {'jobs': [None]}],
                                            error=route.Indeterminate), 130)
 
     def test_complete_missing_job_and_ambiguous_identity_fail_closed(self):
-        api = Mock()
-        api.request.side_effect = [{'jobs': []}, {'status': 'completed'}]
-        with self.assertRaises(route.IntegrityError):
-            route.monitor(api, 12)
-        job = dict(name='build', runner_id=5, status='completed', conclusion='success', steps=[])
-        with self.assertRaises(route.IntegrityError):
-            route.build_job({'jobs': [job, job]})
+        self.run_selection([{'jobs': []}], error=route.IntegrityError)
+        self.run_selection([{'jobs': [job(), job()]}], error=route.IntegrityError)
 
     def test_import_digest_provenance_and_inventory_before_promoting_either_set(self):
         with tempfile.TemporaryDirectory() as scratch:
