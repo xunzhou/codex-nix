@@ -7,6 +7,7 @@ import os
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import time
@@ -15,7 +16,14 @@ REPOSITORY = 'xunzhou/codex-nix'
 VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
 STABLE = re.compile('rust-v(' + VERSION + ')')
 PUBLISHED = re.compile('bundle-codex-v(' + VERSION + r')-[a-f0-9]{16}-[0-9a-z]{16}')
+NATIVE_ASSET = re.compile(r'codex-(?:native-' + VERSION + r'-[a-f0-9]{64}-linux-(?:x86_64|aarch64)'
+                          r'|recipe-' + VERSION + r'-[a-f0-9]{64})\.tar\.gz')
 ROOT = Path(__file__).resolve().parent.parent
+# Documentation, independent CI checks and the route decision do not enter the
+# published artifacts. Compare every other tracked path, including new files.
+NON_PACKAGING_FILES = ('README.md', '.github/workflows/check.yml',
+                       'scripts/probe-update.py', 'scripts/route-release.py',
+                       'tests/update-probe.py', 'tests/route-release.py')
 
 
 def command(*args):
@@ -84,6 +92,81 @@ def releases(repository):
 def published(release):
     return (isinstance(release, dict) and release.get('draft') is False
             and release.get('prerelease') is False)
+
+
+def public_latest():
+    # Pushes have no Actions credential. Ignore user curl configuration as well.
+    url = f'https://api.github.com/repos/{REPOSITORY}/releases/latest'
+    response = command('curl', '--disable', '--silent', '--show-error', '--proto', '=https',
+                       '--connect-timeout', '5', '--max-time', '20', '--write-out',
+                       '\n%{http_code}', url)
+    body, _, status = response.rpartition('\n')
+    if status == '404':
+        return None
+    if status != '200':
+        raise ValueError('public release metadata request failed')
+    release = json.loads(body)
+    if not isinstance(release, dict) or not isinstance(release.get('tag_name'), str):
+        raise ValueError('invalid public release metadata')
+    return release
+
+
+def same_release_inputs(tag, revision, base):
+    if not isinstance(revision, str) or not re.fullmatch('[0-9a-f]{40}', revision):
+        return False
+    ref = 'refs/tags/' + tag
+    # The probe checkout fetches main without tags. Resolve lightweight and
+    # annotated tags against the origin, never a branch named by target_commitish.
+    rows = command('git', 'ls-remote', 'origin', ref, ref + '^{}').splitlines()
+    refs = {name: sha for sha, name in (line.split('\t') for line in rows)}
+    if refs.get(ref + '^{}', refs.get(ref)) != revision:
+        return False
+    if subprocess.run(['git', 'cat-file', '-e', revision + '^{commit}'],
+                      capture_output=True, timeout=10).returncode:
+        return False
+    exclusions = [':(top,exclude,literal)' + path for path in NON_PACKAGING_FILES]
+    changed = command('git', 'diff', '--no-ext-diff', '--no-renames', '--ignore-submodules=none',
+                      '--name-only', '-z', revision, base, '--', '.', *exclusions)
+    return not changed
+
+
+def complete_push_release(version, base):
+    release = public_latest()
+    if not published(release):
+        return False
+    if not isinstance(release.get('published_at'), str):
+        raise ValueError('missing public release timestamp')
+    published_at = datetime.fromisoformat(release['published_at'].replace('Z', '+00:00'))
+    if published_at.utcoffset() is None:
+        raise ValueError('invalid public release timestamp')
+    tag = release['tag_name']
+    match = PUBLISHED.fullmatch(tag)
+    if not match or match[1] != version or not same_release_inputs(tag, release.get('target_commitish'), base):
+        return False
+    # Use the publisher's native key algorithm, including patch bytes, on both
+    # architectures. A same-version tarball from another recipe does not count.
+    native = runpy.run_path(str(ROOT / 'scripts/install-source-codex.py'))
+    recipe = native['load_recipe'](ROOT / 'build.json', version)
+    patches = [ROOT / 'patches' / name for name in recipe['patches']]
+    nix = 'codex-' + tag.removeprefix('bundle-')
+    names = {nix + suffix for suffix in ('-x86_64-linux.nar.zst', '-manifest.json', '-SHA256SUMS')}
+    for machine in ('x86_64', 'aarch64'):
+        key = native['recipe_key'](recipe, patches, version, machine=machine)
+        names.update((f'codex-native-{key}-linux-{machine}.tar.gz', f'codex-recipe-{key}.tar.gz'))
+    assets = release.get('assets')
+    if not isinstance(assets, list):
+        raise ValueError('invalid public asset metadata')
+    seen = set()
+    for asset in assets:
+        if (not isinstance(asset, dict) or not isinstance(asset.get('name'), str)
+                or asset['name'] in seen or asset.get('state') != 'uploaded'
+                or type(asset.get('size')) is not int or asset['size'] <= 0
+                or not isinstance(asset.get('digest'), str)
+                or not re.fullmatch('sha256:[a-f0-9]{64}', asset['digest'])):
+            return False
+        seen.add(asset['name'])
+    # Publication preserves earlier native recipes under the same Nix tag.
+    return names <= seen and all(NATIVE_ASSET.fullmatch(name) for name in seen - names)
 
 
 def attempts(version, base):
@@ -168,6 +251,8 @@ def probe(event, version='', retry=False, claim=False):
         version = json.loads((ROOT / 'build.json').read_text())['default_version']
         if not re.fullmatch(VERSION, version):
             raise ValueError('invalid manifest version')
+        if complete_push_release(version, base):
+            return decision(False, 'published-inputs-unchanged')
         return decision(True, 'packaging-push')
     if version:
         release = api(f'repos/openai/codex/releases/tags/rust-v{version}')

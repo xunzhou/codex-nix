@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,7 @@ print(json.dumps(value))
 ''')
         gh.chmod(0o755)
         self.env = {**os.environ, 'PATH': str(self.bin) + ':' + os.environ['PATH'],
+                    'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
                     'GIT_AUTHOR_NAME': BOT, 'GIT_COMMITTER_NAME': BOT,
                     'GIT_AUTHOR_EMAIL': EMAIL, 'GIT_COMMITTER_EMAIL': EMAIL,
                     'PROBE_FIXTURE': str(self.root / 'fixture.json'),
@@ -140,14 +142,143 @@ print(json.dumps(value))
         self.assertFalse(self.run_probe('--event', 'workflow_dispatch', '--version', '0.173.0', '--retry', '--claim')['build'])
         self.assertEqual(len(self.git('ls-remote', '--refs', 'origin').splitlines()), 1)
 
-    def test_packaging_push_builds_without_api_or_attempt_marker(self):
-        self.fixtures = {}
-        self.save()
-        result = self.run_probe('--event', 'push', '--claim')
-        self.assertTrue(result['build'])
-        self.assertEqual(result['reason'], 'packaging-push')
-        self.assertFalse((self.root / 'calls').exists())
-        self.assertEqual(len(self.git('ls-remote', '--refs', 'origin').splitlines()), 1)
+    def push_fixture(self):
+        """Populate the offline origin with a release built from a known source commit."""
+        for key in ('GH_TOKEN', 'GITHUB_TOKEN'):
+            self.env.pop(key, None)
+        installer = self.repo / 'scripts/install-source-codex.py'
+        shutil.copy2(ROOT / 'scripts/install-source-codex.py', installer)
+        version = '0.172.0'
+        manifest = self.repo / 'build.json'
+        config = json.loads(manifest.read_text())
+        profile = next(iter(config['profiles']))
+        config['releases'] = {version: {'profile': profile, 'patches': []}}
+        manifest.write_text(json.dumps(config))
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Published packaging inputs')
+        base = self.git('rev-parse', 'HEAD').strip()
+        tag = 'codex-v' + version + '-' + 'a' * 16 + '-' + 'b' * 16
+        # Import into a local bare origin. No remote GitHub access is used in these fixtures.
+        subprocess.run(['git', '--git-dir', str(self.origin), 'fetch', '-q', str(self.repo),
+                        f'{base}:refs/tags/bundle-{tag}'], check=True)
+        native = runpy.run_path(str(installer))
+        recipe = native['load_recipe'](manifest, version)
+        names = [f'codex-{tag}-{suffix}' for suffix in ('manifest.json', 'SHA256SUMS', 'x86_64-linux.nar.zst')]
+        for machine in ('x86_64', 'aarch64'):
+            key = native['recipe_key'](recipe, [], version, machine=machine)
+            names.extend([f'codex-native-{key}-linux-{machine}.tar.gz', f'codex-recipe-{key}.tar.gz'])
+        assets = [dict(name=name, state='uploaded', size=20, digest='sha256:' + 'c' * 64) for name in names]
+        self.complete = dict(release('bundle-' + tag), target_commitish=base,
+                             published_at='2026-01-01T00:00:00Z', assets=assets)
+        self.env['PYTHONDONTWRITEBYTECODE'] = '1'
+        self.env['PUSH_REPLY'] = json.dumps(self.complete)
+        self.env['PUSH_HTTP_STATUS'] = '200'
+        self.env['PUSH_GETS'] = str(self.root / 'push-gets')
+        curl = self.bin / 'curl'
+        curl.write_text('''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+urls = [arg for arg in args if arg.startswith('https://')]
+assert urls == ['https://api.github.com/repos/xunzhou/codex-nix/releases/latest']
+assert args[0] == '--disable'
+assert all(arg in ('--disable', '--silent', '--show-error', '--proto', '--connect-timeout',
+                   '--max-time', '--write-out') for arg in args if arg.startswith('-'))
+assert not any(os.getenv(key) for key in ('GH_TOKEN', 'GITHUB_TOKEN'))
+with Path(os.environ['PUSH_GETS']).open('a') as log:
+    print(urls[0], file=log)
+print(os.environ['PUSH_REPLY'])
+print(os.environ['PUSH_HTTP_STATUS'], end='')
+''')
+        curl.chmod(0o755)
+
+    def commit_push_change(self, *paths):
+        for path in paths:
+            file = self.repo / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            with file.open('a') as stream:
+                stream.write('\n# fixture change\n')
+        self.git('add', '--', *paths)
+        self.git('commit', '-qm', 'Change ' + ', '.join(paths))
+
+    def check_push(self, *, build, status='200', body=None, success=True):
+        refs = self.git('ls-remote', '--refs', 'origin')
+        self.env['PUSH_HTTP_STATUS'] = status
+        self.env['PUSH_REPLY'] = body if body is not None else json.dumps(self.complete)
+        gets = Path(self.env['PUSH_GETS'])
+        gets.unlink(missing_ok=True)
+        output = self.root / 'push-outputs'
+        output.unlink(missing_ok=True)
+        result = self.run_probe('--event', 'push', '--claim', '--output', str(output), success=success)
+        if success:
+            self.assertEqual(result['build'], build, result)
+            self.assertEqual(result['version'], '0.172.0')
+            self.assertEqual(result['base'], self.git('rev-parse', 'HEAD').strip())
+            self.assertIn(f'build={str(build).lower()}\n', output.read_text())
+        else:
+            self.assertFalse(output.exists())
+        self.assertEqual(len(gets.read_text().splitlines()), 1)
+        self.assertFalse((self.root / 'calls').exists(), 'push invoked authenticated gh API')
+        self.assertEqual(self.git('ls-remote', '--refs', 'origin'), refs)
+
+    def test_published_route_only_push_skips_without_claim(self):
+        self.push_fixture()
+        self.commit_push_change('scripts/route-release.py', 'tests/route-release.py')
+        self.check_push(build=False)
+
+    def test_packaging_change_anywhere_since_published_source_builds(self):
+        self.push_fixture()
+        self.commit_push_change('flake.nix')
+        self.commit_push_change('scripts/route-release.py')
+        self.check_push(build=True)
+
+    def test_release_script_change_builds_even_for_complete_release(self):
+        self.push_fixture()
+        self.commit_push_change('scripts/publish-release.py')
+        self.check_push(build=True)
+
+    def test_unpublished_or_incomplete_release_still_builds_on_routing_push(self):
+        self.push_fixture()
+        self.commit_push_change('scripts/route-release.py')
+        self.check_push(build=True, status='404', body='{"message":"Not Found"}')
+        for missing in range(len(self.complete['assets'])):
+            with self.subTest(missing=missing):
+                partial = self.complete['assets'].copy()
+                partial.pop(missing)
+                self.check_push(build=True, body=json.dumps(dict(self.complete, assets=partial)))
+
+    def test_release_without_matching_source_tag_cannot_skip(self):
+        self.push_fixture()
+        self.commit_push_change('scripts/route-release.py')
+        reported = dict(self.complete, target_commitish=self.git('rev-parse', 'HEAD').strip())
+        self.check_push(build=True, body=json.dumps(reported))
+
+    def test_only_complete_current_recipe_authorizes_skip(self):
+        self.push_fixture()
+        self.commit_push_change('scripts/route-release.py')
+        previous = dict(self.complete['assets'][-1], name='codex-recipe-0.172.0-' + 'd' * 64 + '.tar.gz')
+        cases = [
+            (self.complete['assets'] + [previous], False),
+            (self.complete['assets'][:-1] + [previous], True),
+            (self.complete['assets'] + [dict(previous, name='unexpected.zip')], True),
+            ([dict(self.complete['assets'][0], digest='unknown')] + self.complete['assets'][1:], True),
+        ]
+        for assets, build in cases:
+            with self.subTest(last=assets[-1]['name'], count=len(assets), build=build):
+                self.check_push(build=build, body=json.dumps(dict(self.complete, assets=assets)))
+
+    def test_different_pinned_version_still_builds(self):
+        self.push_fixture()
+        self.commit_push_change('scripts/route-release.py')
+        tag = self.complete['tag_name'].replace('0.172.0', '0.171.0')
+        self.check_push(build=True, body=json.dumps(dict(self.complete, tag_name=tag)))
+
+    def test_unreadable_push_metadata_fails_closed(self):
+        self.push_fixture()
+        self.commit_push_change('scripts/route-release.py')
+        for status, body in [('200', '{'), ('403', '{}')]:
+            with self.subTest(status=status):
+                self.check_push(build=False, status=status, body=body, success=False)
 
     def test_read_only_preflight_and_explicit_failed_attempt_retry(self):
         self.assertTrue(self.run_probe('--event', 'schedule')['build'])
