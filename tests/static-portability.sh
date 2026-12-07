@@ -36,6 +36,6 @@ smoke_python=$("$nix_command" --extra-experimental-features 'nix-command flakes'
     pkgs = import flake.inputs.nixpkgs { system = builtins.currentSystem; };
   in pkgs.python3.withPackages (ps: [ ps.h2 ])
 ' --argstr repo "$repo_root")
-"$smoke_python/bin/python3" "$repo_root/tests/static-runtime-test.py"
+"$smoke_python/bin/python3" -B "$repo_root/tests/static-runtime-test.py"
 "$smoke_python/bin/python3" "$repo_root/tests/static-runtime.py" "${isolated[@]}" /app/codex-code-mode-host --listen grpc+stdio://
 printf 'Exported binary pair passed without /nix/store or shared libraries.\n'
