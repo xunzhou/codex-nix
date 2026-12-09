@@ -1014,7 +1014,7 @@ index 49b129e64ca9bb28f710a33e7f313a0d05d62966..3b904b1ef4890133fe0d88f7c0963dbd
                  thread_id,
                  requested_cwd,
 diff --git a/codex-rs/tui/src/app/tests/turn_submission.rs b/codex-rs/tui/src/app/tests/turn_submission.rs
-index e76cde444f952112a29a39d6efdd15a073f17c6d..588cd133f4688e85dfd8785ce7a8854e87484270 100644
+index e76cde444f952112a29a39d6efdd15a073f17c6d..f1ad6eb2437f4722aa2fb423d53ecfebc5abf026 100644
 --- a/codex-rs/tui/src/app/tests/turn_submission.rs
 +++ b/codex-rs/tui/src/app/tests/turn_submission.rs
 @@ -642,3 +642,104 @@ async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<
@@ -1087,7 +1087,7 @@ index e76cde444f952112a29a39d6efdd15a073f17c6d..588cd133f4688e85dfd8785ce7a8854e
 +                &app.config.cwd
 +            ))
 +        );
-+        let store = app.thread_event_channels[&thread_id].store.lock().await;
++        let store = app.threads.thread_event_channels[&thread_id].store.lock().await;
 +        assert!(
 +            store
 +                .session
@@ -1123,7 +1123,7 @@ index e76cde444f952112a29a39d6efdd15a073f17c6d..588cd133f4688e85dfd8785ce7a8854e
 +    Ok(())
 +}
 diff --git a/codex-rs/tui/src/app/thread_settings.rs b/codex-rs/tui/src/app/thread_settings.rs
-index 1c3b574c1f8821762ce8154500d2d6e7964e38eb..d1fae3cc7a2cfae96fba9222c3da9137209b6368 100644
+index 1c3b574c1f8821762ce8154500d2d6e7964e38eb..70aaff522fb8c3e6fa30e2f264289808f0d7fc8e 100644
 --- a/codex-rs/tui/src/app/thread_settings.rs
 +++ b/codex-rs/tui/src/app/thread_settings.rs
 @@ -216,6 +216,42 @@ impl App {
@@ -1155,10 +1155,10 @@ index 1c3b574c1f8821762ce8154500d2d6e7964e38eb..d1fae3cc7a2cfae96fba9222c3da9137
 +        {
 +            adopt(session);
 +        }
-+        if let Some(blank) = self.agents_overview.blank_sessions.get_mut(&thread_id) {
++        if let Some(blank) = self.threads.overview.blank_sessions.get_mut(&thread_id) {
 +            adopt(&mut blank.session);
 +        }
-+        if let Some(channel) = self.thread_event_channels.get(&thread_id) {
++        if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
 +            let mut store = channel.store.lock().await;
 +            if let Some(session) = store.session.as_mut() {
 +                adopt(session);
