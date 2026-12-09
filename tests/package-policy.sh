@@ -104,10 +104,13 @@ grep -Fq 'static TEST_DEFAULT_COLORS:' "$patched_palette" ||
   fail 'live palette patch discarded the upstream test palette override'
 grep -Fq 'fn with_test_default_colors<T>(' "$patched_palette" ||
   fail 'live palette patch discarded the upstream scoped test helper'
-grep -Fq 'fn refreshed_default_colors(' "$patched_palette" ||
-  fail 'live palette patch lacks refresh fallback semantics'
-grep -Fq 'fn poll_palette_refresh_signal(' "$patched_events" ||
-  fail 'live palette patch lacks the SIGUSR1 event path'
+grep -Fq 'fn refresh_default_colors_from_terminal(' "$patched_palette" &&
+  grep -Fq 'let Some(colors) = probe.default_colors else {' "$patched_palette" ||
+  fail 'live palette patch must keep cached colors when a manual probe fails'
+grep -Fq 'SignalKind::user_defined1()' "$patched_events" &&
+  grep -Fq 'Pin::new(signal).poll_recv(cx)' "$patched_events" &&
+  grep -Fq 'refresh_default_colors_from_terminal()' "$patched_events" ||
+  fail 'live palette patch lacks the polled SIGUSR1 fallback'
 
 grep -Fq 'bash tests/package-policy.sh' "$check_workflow"
 grep -Fq 'bash tests/update.sh' "$check_workflow"
