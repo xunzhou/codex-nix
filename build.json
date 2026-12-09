@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "default_version": "0.174.0",
+  "default_version": "0.175.0",
   "release_repository": "xunzhou/codex-nix",
   "build": {
     "binaries": {
@@ -95,23 +95,23 @@
     }
   },
   "releases": {
-    "0.174.0": {
+    "0.175.0": {
       "profile": "v8-152.2.0",
       "source": {
-        "url": "https://github.com/openai/codex/archive/refs/tags/rust-v0.174.0.tar.gz",
-        "sha256": "e0348cac37dcd3bf0edb6802c24516f79121e80f0fc65f9ca2fba3fc3b5d5e53",
-        "nar_hash": "sha256-JkvW9yFohZqonbZNXoyEdsf7Sg1fEH7s1EmZZTN+l90="
+        "url": "https://github.com/openai/codex/archive/refs/tags/rust-v0.175.0.tar.gz",
+        "sha256": "d728fdbd333ac35c8534b280ce9fede3b6bec0482d7e70cb06af31b79bfd2e44",
+        "nar_hash": "sha256-LKMtupZo+jW1wm+xZQYoWH6YUeEil71sVrdVUQDe1fo="
       },
       "patches": [
-        "0.174.0/live-palette-refresh.patch",
-        "0.174.0/double-esc-interrupt.patch",
-        "0.174.0/external-editor-reference.patch",
-        "0.174.0/runtime-add-dir.patch",
-        "0.174.0/toggle-turn-details.patch",
-        "0.174.0/model-cycle.patch",
-        "0.174.0/permission-cycle.patch"
+        "0.175.0/live-palette-refresh.patch",
+        "0.175.0/double-esc-interrupt.patch",
+        "0.175.0/external-editor-reference.patch",
+        "0.175.0/runtime-add-dir.patch",
+        "0.175.0/toggle-turn-details.patch",
+        "0.175.0/model-cycle.patch",
+        "0.175.0/permission-cycle.patch"
       ],
-      "cargo_hash": "sha256-5xsIONz9mIts27e/116pwa2e+zsQnvFSW6zQsFcJYwk="
+      "cargo_hash": "sha256-djG9FMcOASdj817K+L/IXQdiMhFHh0NJZaE/TrnmnjU="
     }
   }
 }
