@@ -12,7 +12,8 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - name: Check out source
+      - &checkout
+        name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -50,22 +51,16 @@ jobs:
         shell: bash
         run: nix flake check --no-build
 
-  pr:
-    name: PR ${{ matrix.profile }}
+  pr-release:
+    name: PR release
     if: github.event_name == 'pull_request'
     needs: check
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [release, tests]
     steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
+      - *checkout
 
-      - name: Install Nix
+      - &pr-nix
+        name: Install Nix
         uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
         with:
           extra_nix_config: |
@@ -73,7 +68,8 @@ jobs:
             max-jobs = 1
             system-features = benchmark big-parallel kvm nixos-test codex-artifact-publisher
 
-      - name: Reclaim disk space for Codex build
+      - &pr-disk
+        name: Reclaim disk space for Codex build
         shell: bash
         run: |
           set -euo pipefail
@@ -83,38 +79,18 @@ jobs:
             bash scripts/reclaim-runner-disk.sh
 
       - name: Install runtime isolation tool
-        if: matrix.profile == 'release'
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
 
-      - name: Add memory headroom for optimized Rust tests
+      - &pr-swap
+        name: Add memory headroom for optimized Rust tests
         run: bash scripts/setup-build-swap.sh
 
-      - name: Validate rendered nextest flags
-        if: matrix.profile == 'tests'
-        run: nix shell --inputs-from . nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc nixpkgs#cargo-nextest --command python3 tests/nextest-flags.py
-
-      - name: Verify Cargo dependency reuse
-        if: matrix.profile == 'tests'
-        run: nix shell --inputs-from . nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc --command python3 tests/cargo-dependency-cache.py
-
       - name: Cache release dependencies
-        if: matrix.profile == 'release'
         uses: ./.github/actions/cargo-dependency-cache
         with:
           attribute: releaseDeps
 
-      - name: Cache test dependencies
-        if: matrix.profile == 'tests'
-        uses: ./.github/actions/cargo-dependency-cache
-        with:
-          attribute: testDeps
-
-      - name: Run patched workspace tests
-        if: matrix.profile == 'tests'
-        run: nix --extra-system-features codex-artifact-publisher build -L .#codex.prTests
-
       - name: Build and smoke-test release binaries
-        if: matrix.profile == 'release'
         shell: bash
         run: |
           set -euo pipefail
@@ -123,3 +99,31 @@ jobs:
           ./result/bin/codex-code-mode-host --help >/dev/null
           python3 scripts/export-native.py --package result --output-dir "$RUNNER_TEMP/native-assets"
           sudo bash tests/static-portability.sh result "$RUNNER_TEMP"/native-assets/codex-native-*.tar.gz
+
+  pr-tests:
+    name: PR tests
+    if: github.event_name == 'pull_request'
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+
+      - *pr-nix
+
+      - *pr-disk
+
+      - *pr-swap
+
+      - name: Validate rendered nextest flags
+        run: nix shell --inputs-from . nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc nixpkgs#cargo-nextest --command python3 tests/nextest-flags.py
+
+      - name: Verify Cargo dependency reuse
+        run: nix shell --inputs-from . nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc --command python3 tests/cargo-dependency-cache.py
+
+      - name: Cache test dependencies
+        uses: ./.github/actions/cargo-dependency-cache
+        with:
+          attribute: testDeps
+
+      - name: Run patched workspace tests
+        run: nix --extra-system-features codex-artifact-publisher build -L .#codex.prTests
