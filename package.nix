@@ -119,15 +119,18 @@ let
 
   releaseDeps = dependencySeed "release";
   testDeps = dependencySeed "ci-test";
+  testPreCheck = base.preCheck + ''
+    export SSL_CERT_FILE="${buildPackages.cacert}/etc/ssl/certs/ca-bundle.crt"
+  '';
   published = base.overrideAttrs (old: {
     patches = map (name: ./patches + "/${name}") recipe.patches
-      ++ lib.optional (builtins.elem version [ "0.174.0" "0.175.0" ]) ./patches/rust-1.95-0.174.0.patch;
+      ++ lib.optional (builtins.elem version [ "0.174.0" "0.175.0" "0.177.0" "0.177.1" ]) ./patches/rust-1.95-0.174.0.patch;
     postConfigure = lib.optionalString useDependencyCache ''
       set -o pipefail
       mkdir -p target
       ${zstd} -dc ${releaseDeps}/target.tar.zst | tar -xf - -C target
     '';
-    preCheck = old.preCheck + lib.optionalString useDependencyCache ''
+    preCheck = testPreCheck + lib.optionalString useDependencyCache ''
       # Keep only the finished binaries when switching to the separate test profile.
       mkdir -p release-binaries
       ${lib.concatMapStringsSep "\n" (name: "mv target/${target}/release/${name} release-binaries/") binaries}
@@ -155,7 +158,7 @@ let
       export CARGO_TARGET_DIR="$PWD/target" CARGO_PROFILE_RELEASE_STRIP=false
       runHook postBuild
     '';
-    preCheck = base.preCheck;
+    preCheck = testPreCheck;
     installPhase = ''mkdir -p "$out"'';
   });
 in

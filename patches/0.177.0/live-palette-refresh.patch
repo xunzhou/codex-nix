@@ -1,0 +1,240 @@
+diff --git a/codex-rs/tui/src/app.rs b/codex-rs/tui/src/app.rs
+index 173089e85047ab9cf274453c2d09e7d0b60b70c3..2a399c5a33c4b7d5b753a2249ad802c403ad26ac 100644
+--- a/codex-rs/tui/src/app.rs
++++ b/codex-rs/tui/src/app.rs
+@@ -909,6 +909,7 @@ impl App {
+         let view = self.thread_views.current_mut();
+         view.transcript_view
+             .sync_patch_approval(view.chat_widget.current_patch_approval());
++        self.refresh_syntax_theme_from_terminal_palette();
+         // Input for a chooser or the previous prompt must not decide an unseen request.
+         let queued_prompt_needs_draw =
+             !self.overlay_owns_input() && self.chat_widget.queued_prompt_needs_draw();
+diff --git a/codex-rs/tui/src/app/config_persistence.rs b/codex-rs/tui/src/app/config_persistence.rs
+index 27755e4e1c5c2fcfa614ad67bc70b0664c576f3f..b03fdb7451dd74e1d3a4df114a5c096c77bbf036 100644
+--- a/codex-rs/tui/src/app/config_persistence.rs
++++ b/codex-rs/tui/src/app/config_persistence.rs
+@@ -1280,6 +1280,12 @@ impl App {
+         self.chat_widget.set_tui_pet(Some(pet));
+     }
+ 
++    pub(super) fn refresh_syntax_theme_from_terminal_palette(&self) {
++        if crate::terminal_palette::take_syntax_theme_refresh() {
++            self.restore_runtime_theme_from_config();
++        }
++    }
++
+     pub(super) fn restore_runtime_theme_from_config(&self) {
+         if let Some(name) = self.local_settings.tui.theme.as_deref()
+             && let Some(theme) = crate::render::highlight::resolve_theme_by_name(
+@@ -2256,6 +2262,62 @@ theme = "dracula"
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn palette_refresh_updates_syntax_and_invalidates_caches() {
++        let mut app = make_test_app().await;
++        app.local_settings.tui.theme = None;
++        for (fg, bg, name) in [
++            ((76, 79, 105), (239, 241, 245), "catppuccin-latte"),
++            ((205, 214, 244), (30, 30, 46), "catppuccin-mocha"),
++        ] {
++            crate::terminal_palette::with_test_default_colors(
++                crate::terminal_probe::DefaultColors { fg, bg },
++                || {
++                    let revision = crate::render::highlight::syntax_theme_revision();
++                    crate::terminal_palette::request_syntax_theme_refresh();
++                    app.refresh_syntax_theme_from_terminal_palette();
++                    let expected =
++                        crate::render::highlight::resolve_theme_by_name(name, None).unwrap();
++                    assert_eq!(
++                        crate::render::highlight::current_syntax_theme().settings,
++                        expected.settings
++                    );
++                    assert_eq!(
++                        crate::render::highlight::syntax_theme_revision(),
++                        revision + 1
++                    );
++                    app.refresh_syntax_theme_from_terminal_palette();
++                    assert_eq!(
++                        crate::render::highlight::syntax_theme_revision(),
++                        revision + 1
++                    );
++                },
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn palette_refresh_preserves_theme_selected_after_startup() {
++        let mut app = make_test_app().await;
++        app.sync_tui_theme_selection("dracula".to_string());
++        crate::terminal_palette::with_test_default_colors(
++            crate::terminal_probe::DefaultColors {
++                fg: (76, 79, 105),
++                bg: (239, 241, 245),
++            },
++            || {
++                crate::terminal_palette::request_syntax_theme_refresh();
++                app.refresh_syntax_theme_from_terminal_palette();
++                let expected =
++                    crate::render::highlight::resolve_theme_by_name("dracula", None).unwrap();
++                assert_eq!(
++                    crate::render::highlight::current_syntax_theme().settings,
++                    expected.settings
++                );
++            },
++        );
++    }
++
+     #[tokio::test]
+     async fn sync_tui_theme_selection_updates_chat_widget_config_copy() {
+         let mut app = make_test_app().await;
+diff --git a/codex-rs/tui/src/terminal_palette.rs b/codex-rs/tui/src/terminal_palette.rs
+index 6e740510e475bbd1a5d7ddccabbb58da300931e1..c30c26223648792b2d1897423f05a246a013e6e7 100644
+--- a/codex-rs/tui/src/terminal_palette.rs
++++ b/codex-rs/tui/src/terminal_palette.rs
+@@ -135,6 +135,49 @@ pub fn default_bg() -> Option<(u8, u8, u8)> {
+     default_colors().map(|c| c.bg)
+ }
+ 
++// Defer syntax refresh to the app so current session preferences are respected.
++#[cfg(not(test))]
++static SYNTAX_THEME_REFRESH_PENDING: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++#[cfg(test)]
++thread_local! {
++    static SYNTAX_THEME_REFRESH_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++pub(crate) fn request_syntax_theme_refresh() {
++    #[cfg(not(test))]
++    SYNTAX_THEME_REFRESH_PENDING.store(true, std::sync::atomic::Ordering::Release);
++    #[cfg(test)]
++    SYNTAX_THEME_REFRESH_PENDING.with(|pending| pending.set(true));
++}
++
++pub(crate) fn take_syntax_theme_refresh() -> bool {
++    #[cfg(not(test))]
++    {
++        SYNTAX_THEME_REFRESH_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
++    }
++    #[cfg(test)]
++    SYNTAX_THEME_REFRESH_PENDING.with(|pending| pending.replace(false))
++}
++
++#[cfg(unix)]
++pub(crate) fn refresh_default_colors_from_terminal() -> bool {
++    let Ok(probe) = crate::terminal_probe::startup(
++        crate::terminal_probe::DEFAULT_TIMEOUT,
++        crate::terminal_probe::StartupKeyboardEnhancementProbe::Skip,
++        false, // Refresh colors without querying graphics support again.
++    ) else {
++        return false;
++    };
++    let Some(colors) = probe.default_colors else {
++        return false;
++    };
++    if set_default_colors(Some(colors.into())) {
++        request_syntax_theme_refresh();
++    }
++    true
++}
++
+ #[cfg(any(unix, windows))]
+ pub(crate) fn set_default_colors(colors: Option<DefaultColors>) -> bool {
+     imp::set_default_colors(colors)
+diff --git a/codex-rs/tui/src/tui/event_stream.rs b/codex-rs/tui/src/tui/event_stream.rs
+index 19cc96157cf3505ca2720fdee78157130f6a4727..5bb0760dc4d03d0dfd068cc7963a1756d37ba3e7 100644
+--- a/codex-rs/tui/src/tui/event_stream.rs
++++ b/codex-rs/tui/src/tui/event_stream.rs
+@@ -65,6 +65,8 @@ struct BrokerInput<S: EventSource> {
+     source: EventBrokerState<S>,
+     #[cfg(unix)]
+     palette: Option<PaletteSource>,
++    #[cfg(unix)]
++    palette_refresh_signal: Option<tokio::signal::unix::Signal>,
+     // The first non-drag report (or end of input) belongs to the next poll, even
+     // if a different stream takes over the shared terminal.
+     lookahead: Lookahead,
+@@ -129,6 +131,11 @@ impl<S: EventSource + Default> EventBroker<S> {
+                 source: EventBrokerState::Start,
+                 #[cfg(unix)]
+                 palette: None,
++                #[cfg(unix)]
++                palette_refresh_signal: tokio::signal::unix::signal(
++                    tokio::signal::unix::SignalKind::user_defined1(),
++                )
++                .ok(),
+                 pending_focus: VecDeque::new(),
+                 lookahead: Poll::Pending,
+                 drain_failed: false,
+@@ -431,6 +438,24 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
+                         return Poll::Ready(None);
+                     }
+                     Poll::Pending => {
++                        // A manual refresh waits until the broker owns stdin and ready input
++                        // has been delivered. Use the live source when it owns the reader.
++                        #[cfg(unix)]
++                        if state.palette_refresh_signal.as_mut().is_some_and(|signal| {
++                            matches!(Pin::new(signal).poll_recv(cx), Poll::Ready(Some(())))
++                        }) {
++                            if let Some(palette) = &mut state.palette {
++                                palette.request_refresh();
++                                continue;
++                            }
++                            state.source = EventBrokerState::Start;
++                            if !crate::terminal_palette::refresh_default_colors_from_terminal() {
++                                tracing::warn!(
++                                    "terminal palette refresh did not return default colors"
++                                );
++                            }
++                            return Poll::Ready(Some(TuiEvent::Draw));
++                        }
+                         drop(state);
+                         // Poll resume_stream so resume_events can wake us even while waiting on stdin
+                         match Pin::new(&mut self.resume_stream).poll_next(cx) {
+@@ -772,6 +797,31 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(unix)]
++    #[tokio::test(flavor = "current_thread")]
++    async fn palette_refresh_signal_waits_for_resume_and_queued_input() {
++        use futures::FutureExt;
++
++        let (broker, handle, _draw_tx, draw_rx, focused) = setup();
++        let mut stream = make_stream(broker.clone(), draw_rx, focused);
++        broker.pause_events();
++        let status = std::process::Command::new("kill")
++            .args(["-USR1", &std::process::id().to_string()])
++            .status()
++            .expect("send SIGUSR1");
++        assert!(status.success());
++        tokio::task::yield_now().await;
++        assert!(stream.next().now_or_never().is_none());
++        broker.resume_events();
++        let key = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
++        handle.send(Ok(Event::Key(key)));
++        assert!(matches!(stream.next().await, Some(TuiEvent::Key(seen)) if seen == key));
++        assert!(matches!(
++            timeout(Duration::from_secs(2), stream.next()).await,
++            Ok(Some(TuiEvent::Draw))
++        ));
++    }
++
+     #[tokio::test(flavor = "current_thread")]
+     async fn draw_and_key_events_yield_both() {
+         let (broker, handle, draw_tx, draw_rx, terminal_focused) = setup();
+diff --git a/codex-rs/tui/src/tui/palette_source.rs b/codex-rs/tui/src/tui/palette_source.rs
+index 104fc49e1e59068d379fe09ba6a9948800df480b..8f94f2fa8a44b15fd046cdb8e9d91589929dd044 100644
+--- a/codex-rs/tui/src/tui/palette_source.rs
++++ b/codex-rs/tui/src/tui/palette_source.rs
+@@ -138,6 +138,7 @@ impl PaletteSource {
+                 if let Some(colors) = std::mem::take(&mut self.replies).colors()
+                     && set_default_colors(Some(colors))
+                 {
++                    crate::terminal_palette::request_syntax_theme_refresh();
+                     self.frames.schedule_frame();
+                 }
+             }
