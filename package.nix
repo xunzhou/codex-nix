@@ -121,7 +121,7 @@ let
   testDeps = dependencySeed "ci-test";
   published = base.overrideAttrs (old: {
     patches = map (name: ./patches + "/${name}") recipe.patches
-      ++ lib.optional (builtins.elem version [ "0.174.0" "0.175.0" ]) ./patches/rust-1.95-0.174.0.patch;
+      ++ lib.optional (builtins.elem version [ "0.174.0" "0.175.0" "0.177.0" ]) ./patches/rust-1.95-0.174.0.patch;
     postConfigure = lib.optionalString useDependencyCache ''
       set -o pipefail
       mkdir -p target

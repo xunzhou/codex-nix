@@ -1,0 +1,235 @@
+diff --git a/codex-rs/config/src/tui_keymap.rs b/codex-rs/config/src/tui_keymap.rs
+index 383ce17689f7ec286cce00f5cdff2608fb38b4cb..84a4914b07697ab6173f5ad33012fa065b146c01 100644
+--- a/codex-rs/config/src/tui_keymap.rs
++++ b/codex-rs/config/src/tui_keymap.rs
+@@ -235,6 +235,10 @@ pub struct TuiChatKeymap {
+     pub increase_reasoning_effort: Option<KeybindingsSpec>,
+     /// Switch to the previous available permission mode.
+     pub previous_permission_mode: Option<KeybindingsSpec>,
++    /// Cycle to the next available model for this session.
++    pub next_model: Option<KeybindingsSpec>,
++    /// Cycle to the previous available model for this session.
++    pub previous_model: Option<KeybindingsSpec>,
+     /// Switch to the next available permission mode.
+     pub next_permission_mode: Option<KeybindingsSpec>,
+     /// Move up through pending async questions, then edit the most recently queued message.
+diff --git a/codex-rs/core/config.schema.json b/codex-rs/core/config.schema.json
+index 931c5aa0b569c19c079d525600af4fbf1cfadf5f..ebafab559276fdbb4682dc655382ad06b0b0e2a2 100644
+--- a/codex-rs/core/config.schema.json
++++ b/codex-rs/core/config.schema.json
+@@ -5773,8 +5773,10 @@
+               "edit_queued_message": null,
+               "increase_reasoning_effort": null,
+               "interrupt_turn": null,
++              "next_model": null,
+               "next_permission_mode": null,
+               "open_presets": null,
++              "previous_model": null,
+               "previous_permission_mode": null,
+               "prompt_stack_back": null,
+               "scroll_down": null,
+@@ -6377,6 +6379,14 @@
+           ],
+           "description": "Interrupt the active turn."
+         },
++        "next_model": {
++          "allOf": [
++            {
++              "$ref": "#/definitions/KeybindingsSpec"
++            }
++          ],
++          "description": "Cycle to the next available model for this session."
++        },
+         "next_permission_mode": {
+           "allOf": [
+             {
+@@ -6393,6 +6403,14 @@
+           ],
+           "description": "Open saved prompts and slash commands."
+         },
++        "previous_model": {
++          "allOf": [
++            {
++              "$ref": "#/definitions/KeybindingsSpec"
++            }
++          ],
++          "description": "Cycle to the previous available model for this session."
++        },
+         "previous_permission_mode": {
+           "allOf": [
+             {
+@@ -7029,8 +7047,10 @@
+             "edit_queued_message": null,
+             "increase_reasoning_effort": null,
+             "interrupt_turn": null,
++            "next_model": null,
+             "next_permission_mode": null,
+             "open_presets": null,
++            "previous_model": null,
+             "previous_permission_mode": null,
+             "prompt_stack_back": null,
+             "scroll_down": null,
+diff --git a/codex-rs/tui/src/chatwidget/interaction.rs b/codex-rs/tui/src/chatwidget/interaction.rs
+index 25904100e42410c06607398454b73b951d9a2bd2..592fbac03beba1f514a67502a33a8b8131152a16 100644
+--- a/codex-rs/tui/src/chatwidget/interaction.rs
++++ b/codex-rs/tui/src/chatwidget/interaction.rs
+@@ -323,7 +323,10 @@ impl ChatWidget {
+             return KeyEventAction::None;
+         }
+ 
+-        if self.handle_reasoning_shortcut(key_event) || self.handle_permission_shortcut(key_event) {
++        if self.handle_model_shortcut(key_event)
++            || self.handle_reasoning_shortcut(key_event)
++            || self.handle_permission_shortcut(key_event)
++        {
+             self.bottom_pane.clear_quit_shortcut_hint();
+             self.quit_shortcut_expires_at = None;
+             self.quit_shortcut_key = None;
+diff --git a/codex-rs/tui/src/chatwidget/slash_dispatch.rs b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+index fb1dbede6a43a591ac82ddbb0aca2bb275ffbc2b..e6bb1cc64607ba9a59c7fa3eba5b3221dc06e5e7 100644
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -76,6 +76,47 @@ impl ChatWidget {
+         self.request_redraw();
+     }
+ 
++    pub(super) fn handle_model_shortcut(&mut self, key_event: KeyEvent) -> bool {
++        let reverse = self.chat_keymap.previous_model.is_pressed(key_event);
++        if (!reverse && !self.chat_keymap.next_model.is_pressed(key_event))
++            || !self.bottom_pane.no_modal_or_popup_active()
++        {
++            return false;
++        }
++        if self.blocks_direct_input {
++            self.add_error_message(PARENT_OWNED_INPUT_MESSAGE.to_string());
++            return true;
++        }
++        if !self.ensure_slash_command_allowed_in_side_conversation(SlashCommand::Model) {
++            return true;
++        }
++        if self.slash_command_blocked_by_active_task(SlashCommand::Model, SlashCommandDispatchSource::Live) {
++            self.add_error_message("Model switching is disabled while a task is in progress.".to_string());
++            return true;
++        }
++
++        let current = self.current_model();
++        let mut choices = self.model_catalog.models().iter().filter(|m| m.show_in_picker);
++        let next = if reverse {
++            let last = choices.clone().next_back();
++            choices.rfind(|m| m.model == current).and_then(|_| choices.next_back()).or(last)
++        } else {
++            let first = choices.clone().next();
++            choices.find(|m| m.model == current).and_then(|_| choices.next()).or(first)
++        };
++        if let Some(model) = next {
++            if model.model != current {
++                let slug = model.model.clone();
++                self.handle_model_command_args(&slug);
++                self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
++            }
++        } else {
++            self.add_info_message("No models available to cycle through.".to_string(), None);
++        }
++        true
++    }
++
++
+     /// Dispatch a bare slash command and record its staged local-history entry.
+     ///
+     /// The composer stages history before returning `InputResult::Command`; this wrapper commits
+diff --git a/codex-rs/tui/src/keymap.rs b/codex-rs/tui/src/keymap.rs
+index b70728921f4b38c58df0cb9fcb3427fa2ef7d99e..29cc071d7c25dcdcdfaab21248e01c6e4095e8dd 100644
+--- a/codex-rs/tui/src/keymap.rs
++++ b/codex-rs/tui/src/keymap.rs
+@@ -187,6 +187,10 @@ pub(crate) struct ChatKeymap {
+     pub(crate) increase_reasoning_effort: Vec<KeyBinding>,
+     /// Switch to the previous available permission mode.
+     pub(crate) previous_permission_mode: Vec<KeyBinding>,
++    /// Cycle to the next available model for this session.
++    pub(crate) next_model: Vec<KeyBinding>,
++    /// Cycle to the previous available model for this session.
++    pub(crate) previous_model: Vec<KeyBinding>,
+     /// Switch to the next available permission mode.
+     pub(crate) next_permission_mode: Vec<KeyBinding>,
+     /// Move forward through async questions, then edit the most recently queued message.
+@@ -1059,6 +1063,8 @@ impl RuntimeKeymap {
+                 chat,
+                 previous_permission_mode
+             ),
++            next_model: resolve_local!(keymap, defaults, chat, next_model),
++            previous_model: resolve_local!(keymap, defaults, chat, previous_model),
+             next_permission_mode: resolve_local!(keymap, defaults, chat, next_permission_mode),
+             edit_queued_message: resolve_bindings(
+                 keymap.chat.edit_queued_message.as_ref(),
+@@ -2065,6 +2071,8 @@ impl RuntimeKeymap {
+                     shift(KeyCode::Up)
+                 ],
+                 previous_permission_mode: default_bindings![],
++                next_model: default_bindings![alt(KeyCode::Char('m'))],
++                previous_model: vec![KeyBinding::new(KeyCode::Char('m'), KeyModifiers::ALT | KeyModifiers::SHIFT)],
+                 next_permission_mode: default_bindings![],
+                 edit_queued_message: default_bindings![shift(KeyCode::Left), alt(KeyCode::Up)],
+                 prompt_stack_back: default_bindings![shift(KeyCode::Right), alt(KeyCode::Down)],
+@@ -2467,6 +2475,8 @@ on another keyboard layout. Choose an ASCII key for consent actions."
+                 "chat.previous_permission_mode",
+                 &self.chat.previous_permission_mode,
+             ),
++            ("chat.next_model", &self.chat.next_model),
++            ("chat.previous_model", &self.chat.previous_model),
+             ("chat.next_permission_mode", &self.chat.next_permission_mode),
+             ("chat.prompt_stack_back", &self.chat.prompt_stack_back),
+             ("chat.skip_question", &self.chat.skip_question),
+@@ -2612,6 +2622,13 @@ on another keyboard layout. Choose an ASCII key for consent actions."
+                 "chat.previous_permission_mode",
+                 self.chat.previous_permission_mode.as_slice(),
+             ),
++            (
++                "chat.next_model",
++                self.chat.next_model.as_slice(),
++            ),            (
++                "chat.previous_model",
++                self.chat.previous_model.as_slice(),
++            ),
+             (
+                 "chat.next_permission_mode",
+                 self.chat.next_permission_mode.as_slice(),
+@@ -2802,6 +2819,13 @@ on another keyboard layout. Choose an ASCII key for consent actions."
+                     "chat.previous_permission_mode",
+                     self.chat.previous_permission_mode.as_slice(),
+                 ),
++                (
++                    "chat.next_model",
++                    self.chat.next_model.as_slice(),
++                ),                (
++                    "chat.previous_model",
++                    self.chat.previous_model.as_slice(),
++                ),
+                 (
+                     "chat.next_permission_mode",
+                     self.chat.next_permission_mode.as_slice(),
+diff --git a/codex-rs/tui/src/keymap/bindings.rs b/codex-rs/tui/src/keymap/bindings.rs
+index 26a5f9a4d2ec1b5df6bab4f345c72d32d267cf60..d1988b23ea073e1b971335f082b09cc389b1dec5 100644
+--- a/codex-rs/tui/src/keymap/bindings.rs
++++ b/codex-rs/tui/src/keymap/bindings.rs
+@@ -373,6 +373,8 @@ define_runtime_action_bindings! {
+         decrease_reasoning_effort,
+         increase_reasoning_effort,
+         previous_permission_mode,
++        next_model,
++        previous_model,
+         next_permission_mode,
+         edit_queued_message,
+         prompt_stack_back,
+diff --git a/codex-rs/tui/src/keymap_setup/actions.rs b/codex-rs/tui/src/keymap_setup/actions.rs
+index eb7a243fa0b152754df03ecdd630b399240532bd..b12ddcdbe276df049a40f420693fd30288cc87db 100644
+--- a/codex-rs/tui/src/keymap_setup/actions.rs
++++ b/codex-rs/tui/src/keymap_setup/actions.rs
+@@ -154,6 +154,8 @@ define_keymap_actions! {
+         decrease_reasoning_effort => "Decrease reasoning effort.",
+         increase_reasoning_effort => "Increase reasoning effort.",
+         previous_permission_mode => "Switch to the previous available permission mode.",
++        next_model => "Cycle to the next available model for this session.",
++        previous_model => "Cycle to the previous available model for this session.",
+         next_permission_mode => "Switch to the next available permission mode.",
+         edit_queued_message => "Move forward through questions, then edit the last queued message.",
+         prompt_stack_back => "Move back through questions toward the composer.",

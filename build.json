@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "default_version": "0.175.0",
+  "default_version": "0.177.0",
   "release_repository": "xunzhou/codex-nix",
   "build": {
     "binaries": {
@@ -112,6 +112,24 @@
         "0.175.0/permission-cycle.patch"
       ],
       "cargo_hash": "sha256-djG9FMcOASdj817K+L/IXQdiMhFHh0NJZaE/TrnmnjU="
+    },
+    "0.177.0": {
+      "profile": "v8-152.2.0",
+      "source": {
+        "url": "https://github.com/openai/codex/archive/refs/tags/rust-v0.177.0.tar.gz",
+        "sha256": "7bb46bc3cea0aaf28386af38b2d7032b12f2c26a812e38ebc32e68127dc77247",
+        "nar_hash": "sha256-BcqN0mrdm6uI1cOA4E0oHh6pIIMkBprWISr+r2UbDCA="
+      },
+      "patches": [
+        "0.177.0/live-palette-refresh.patch",
+        "0.177.0/double-esc-interrupt.patch",
+        "0.177.0/external-editor-reference.patch",
+        "0.177.0/runtime-add-dir.patch",
+        "0.177.0/toggle-turn-details.patch",
+        "0.177.0/model-cycle.patch",
+        "0.177.0/permission-cycle.patch"
+      ],
+      "cargo_hash": "sha256-VhI0Y14sF+WoMW8TF6tJe1/Km1qcJ0P582tU1Z3zsqs="
     }
   }
 }
