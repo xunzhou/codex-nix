@@ -48,13 +48,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertLess(update.index('attribute: releaseDeps'), update.index('attribute: testDeps'))
         self.assertLess(update.index('attribute: testDeps'), update.index('build -L .#codex'))
 
-        check = (ROOT / '.github/workflows/check.yml').read_text().split('  pr:\n', 1)[1]
-        self.assertIn("if: github.event_name == 'pull_request'", check)
-        self.assertIn('profile: [release, tests]', check)
-        steps = check.split('      - name: ')
+        check = (ROOT / '.github/workflows/check.yml').read_text()
+        parts = re.split(r'^  ([a-z][a-z0-9-]*):\s*$', check.split('jobs:\n', 1)[1], flags=re.MULTILINE)
+        jobs = dict(zip(parts[1::2], parts[2::2]))
+        self.assertEqual(set(jobs), {'check', 'pr-release', 'pr-tests'})
         for profile, seed, target in [('release', 'releaseDeps', 'prBinaries'),
                                       ('tests', 'testDeps', 'prTests')]:
-            relevant = '\n'.join(step for step in steps if f"if: matrix.profile == '{profile}'" in step)
+            relevant = jobs[f'pr-{profile}']
+            self.assertIn(f'    name: PR {profile}\n', relevant)
+            self.assertIn("    if: github.event_name == 'pull_request'\n", relevant)
+            self.assertIn('    needs: check\n', relevant)
             self.assertLess(relevant.index(f'attribute: {seed}'), relevant.index(f'build -L .#codex.{target}'))
             self.assertEqual(relevant.count('uses: ./.github/actions/cargo-dependency-cache'), 1)
         cache = (ROOT / '.github/actions/cargo-dependency-cache/action.yml').read_text()
