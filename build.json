@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "default_version": "0.177.1",
+  "default_version": "0.177.3",
   "release_repository": "xunzhou/codex-nix",
   "build": {
     "binaries": {
@@ -137,6 +137,24 @@
         "url": "https://github.com/openai/codex/archive/refs/tags/rust-v0.177.1.tar.gz",
         "sha256": "0fb61cd1e953058fb6c5687b30e7f6eec2685a8b8ae4083b2161f29bb4b492d5",
         "nar_hash": "sha256-n6pZ7ZZAmWEpQPSavk2SpHnJ85xKPnItNott/hgXn3A="
+      },
+      "patches": [
+        "0.177.0/live-palette-refresh.patch",
+        "0.177.0/double-esc-interrupt.patch",
+        "0.177.0/external-editor-reference.patch",
+        "0.177.0/runtime-add-dir.patch",
+        "0.177.0/toggle-turn-details.patch",
+        "0.177.0/model-cycle.patch",
+        "0.177.0/permission-cycle.patch"
+      ],
+      "cargo_hash": "sha256-VhI0Y14sF+WoMW8TF6tJe1/Km1qcJ0P582tU1Z3zsqs="
+    },
+    "0.177.3": {
+      "profile": "v8-152.2.0",
+      "source": {
+        "url": "https://github.com/openai/codex/archive/refs/tags/rust-v0.177.3.tar.gz",
+        "sha256": "dbdb81e2aedd59ed9e0fdcef95455e7a678eab42126622d42b7014291a590678",
+        "nar_hash": "sha256-+F6+o65JDjYEDPFZ0GNbDdnQuarpK1mVULhpjVS+3P0="
       },
       "patches": [
         "0.177.0/live-palette-refresh.patch",
