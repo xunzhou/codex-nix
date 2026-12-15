@@ -2,7 +2,6 @@
 import argparse
 import json
 from pathlib import Path
-import re
 import runpy
 import shutil
 import subprocess
@@ -13,9 +12,9 @@ ROOT = Path(__file__).resolve().parent.parent
 GH = shutil.which('gh-personal') or 'gh'
 
 
-def api(path, *args):
+def api(path):
     return json.loads(subprocess.check_output(
-        [GH, 'api', f'repos/{REPO}/{path}', *args], timeout=45))
+        [GH, 'api', '--method', 'GET', f'repos/{REPO}/{path}'], timeout=45))
 
 
 def require(condition, message):
@@ -53,13 +52,7 @@ def pr_gate(number, reviewed=None):
     require(fresh['head']['sha'] == head and fresh['base']['sha'] == base and
             fresh['state'] == 'open' and not fresh['draft'] and fresh['mergeable'] is True and
             fresh['mergeable_state'] == 'clean', 'PR changed or merge blocked')
-    if reviewed is not None:
-        result = api(f'pulls/{number}/merge', '--method', 'PUT', '-f', f'sha={head}',
-                     '-f', 'merge_method=merge')
-        require(result['merged'] is True, 'Merge not confirmed. Re-read PR before retrying.')
-        print('Merged', result['sha'])
-    else:
-        print('Checks passed. Review scope and diff before merging.')
+    print('Checks passed. Review scope and diff before merging.')
 
 
 def audit_release(run_id):
@@ -88,16 +81,14 @@ def main():
     commands = parser.add_subparsers(required=True)
     pr = commands.add_parser('pr')
     pr.add_argument('number', type=int)
-    pr.add_argument('--merge-reviewed', metavar='FULL_HEAD_SHA')
+    pr.add_argument('--reviewed-head', metavar='FULL_HEAD_SHA')
     release = commands.add_parser('release')
     release.add_argument('run_id', type=int)
     args = parser.parse_args()
     if hasattr(args, 'run_id'):
         audit_release(args.run_id)
     else:
-        if args.merge_reviewed is not None:
-            require(re.fullmatch(r'[0-9a-f]{40}', args.merge_reviewed), 'Full SHA required')
-        pr_gate(args.number, args.merge_reviewed)
+        pr_gate(args.number, args.reviewed_head)
 
 
 if __name__ == '__main__':

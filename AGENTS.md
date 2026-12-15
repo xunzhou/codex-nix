@@ -48,9 +48,11 @@ for the maintainer to review. A local commit alone is invisible to remote CI.
 4. Use a trusted checkout of main to run `python3 scripts/maintain.py pr NUMBER`.
    Only a current pull_request run with successful **check**, **PR tests** and
    **PR release** counts. Push runs can have skipped jobs with the same names.
-   Refresh a stale branch and recheck it. Merge dependencies first. When
-   authorized, use `python3 scripts/maintain.py pr NUMBER --merge-reviewed SHA`
-   with the full head SHA you reviewed. Re-read GitHub after ambiguous results.
+   Refresh a stale branch and recheck it. Merge dependencies first. Immediately before an authorized native exact-head merge, recheck main,
+   the reviewed head, rules, reviews and CI, and record the tested merge tree.
+   The native head guard does not pin main atomically. Afterward verify canonical
+   main, ordered parents (recorded base then reviewed head), and the tested tree.
+   Stop and reconcile any mismatch or ambiguous result before further action.
    Never merge with failing, missing or stale evidence.
 5. Follow the new **Update Codex** run through publication and all three
    installation jobs. From an up-to-date, clean main checkout run
@@ -60,6 +62,10 @@ for the maintainer to review. A local commit alone is invisible to remote CI.
    Documentation-only changes can finish without a new release.
 
 ## Recovery
+
+- If the probe reports an existing matching bundle and a different Latest,
+  reconcile the current main inputs, both release tags and verified assets.
+  Rebuilding cannot promote an existing bundle over another of the same version.
 
 - Distinguish a failed compilation from a runner outage or API error. Correct
   deterministic failures before retrying. For a confirmed transient failure

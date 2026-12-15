@@ -22,16 +22,15 @@ class GateTests(unittest.TestCase):
 
     def gate(self, reviewed=None, fresh=None):
         with patch.object(m, 'api', side_effect=[self.pr, dict(workflow_runs=[self.run]),
-                          self.jobs, fresh or self.pr, dict(merged=True, sha='c' * 40)]) as api:
+                          self.jobs, fresh or self.pr]) as api:
             m.pr_gate(3, reviewed)
             return api
 
     def test_read_only_default(self):
         self.assertEqual(self.gate().call_count, 4)
 
-    def test_exact_head_sent(self):
-        self.gate(self.head).assert_called_with('pulls/3/merge', '--method', 'PUT',
-                                               '-f', 'sha=' + self.head, '-f', 'merge_method=merge')
+    def test_reviewed_head_is_read_only(self):
+        self.assertEqual(self.gate(self.head).call_count, 4)
 
     def test_wrong_reviewed_head(self):
         with self.assertRaisesRegex(ValueError, 'Reviewed head'):

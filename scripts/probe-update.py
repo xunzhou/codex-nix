@@ -279,7 +279,7 @@ def probe(event, version='', retry=False, claim=False):
             return decision(False, 'older-than-pin')
     # A push can fail after merging a new patch for an already published
     # stable. Only the checked-in version has local inputs we can compare.
-    # Reuse authenticated listing metadata, without an extra Latest request.
+    latest_checked = False
     reason = 'new-stable'
     for release in releases(REPOSITORY):
         if not published(release):
@@ -287,8 +287,17 @@ def probe(event, version='', retry=False, claim=False):
         match = PUBLISHED.fullmatch(release.get('tag_name', ''))
         if not match or match[1] != version:
             continue
-        if version != pinned or complete_release(release, version, base):
+        if version != pinned:
             return decision(False, 'already-published')
+        if not latest_checked:
+            latest = api(f'repos/{REPOSITORY}/releases/latest')
+            if not published(latest) or not isinstance(latest.get('tag_name'), str):
+                raise ValueError('invalid Latest release')
+            if complete_release(latest, version, base):
+                return decision(False, 'already-published')
+            latest_checked = True
+        if complete_release(release, version, base):
+            raise LatestConflict(release['tag_name'], latest['tag_name'])
         reason = 'unpublished-inputs'
     prefix, entries = attempts(version, base)
     if entries:
@@ -311,6 +320,13 @@ def probe(event, version='', retry=False, claim=False):
     return decision(True, 'explicit-retry' if retry else 'bounded-recovery' if entries else reason)
 
 
+class LatestConflict(ValueError):
+    def __init__(self, matching, latest):
+        def label(tag):
+            return tag if isinstance(tag, str) and len(tag) <= 128 and PUBLISHED.fullmatch(tag) else 'unrecognized'
+        super().__init__(f'Latest needs reconciliation: matching={label(matching)} latest={label(latest)}. No build authorized.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--event', choices=('push', 'schedule', 'workflow_dispatch'), required=True)
@@ -325,6 +341,9 @@ def main():
         if args.output:
             with args.output.open('a') as output:
                 output.write(f'build={str(result["build"]).lower()}\nversion={result["version"]}\nbase={result["base"]}\n')
+    except LatestConflict as conflict:
+        print(conflict, file=sys.stderr)
+        return 1
     except (ValueError, OSError, subprocess.SubprocessError):
         print('release probe failed; no build authorized', file=sys.stderr)
         return 1

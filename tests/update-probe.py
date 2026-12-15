@@ -457,6 +457,7 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
         self.fixtures['repos/openai/codex/releases?per_page=100'] = [release('rust-v0.172.0')]
         self.fixtures['repos/openai/codex/releases/tags/rust-v0.172.0'] = release('rust-v0.172.0')
         self.fixtures['repos/xunzhou/codex-nix/releases?per_page=100&page=1'] = [self.complete]
+        self.fixtures['repos/xunzhou/codex-nix/releases/latest'] = self.complete
         self.save()
 
     def test_scheduled_patch_repair_uses_existing_bounded_attempts(self):
@@ -494,20 +495,50 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
         for incomplete in (dict(self.complete, assets=self.complete['assets'][:-1]),
                            dict(self.complete, target_commitish='1' * 40)):
             self.fixtures[key] = [incomplete]
+            self.fixtures['repos/xunzhou/codex-nix/releases/latest'] = incomplete
             self.save()
             self.assertTrue(self.run_probe('--event', 'schedule')['build'])
-            self.fixtures[key].append(self.complete)
+            self.fixtures[key].insert(0, self.complete)
             self.save()
-            self.assertFalse(self.run_probe('--event', 'schedule')['build'])
+            result = self.run_probe('--event', 'schedule', '--claim', success=False)
+            self.assertIn('Latest needs reconciliation', result.stderr)
+            self.assertNotIn('-attempt-', self.git('ls-remote', '--refs', 'origin'))
 
-    def test_same_published_version_has_only_two_gets_and_false_job_output(self):
+    def test_reverted_recipe_requires_latest_reconciliation_without_claim(self):
+        self.published_pin()
+        first = self.complete
+        self.commit_push_change('patches/test.patch')
+        wrong_tag = first['tag_name'].replace('a' * 16, 'd' * 16)
+        revision = self.git('rev-parse', 'HEAD').strip()
+        subprocess.run(['git', '--git-dir', str(self.origin), 'fetch', '-q', str(self.repo),
+                        f'{revision}:refs/tags/{wrong_tag}'], check=True)
+        wrong = dict(first, tag_name=wrong_tag, target_commitish=revision,
+                     assets=[dict(a, name=a['name'].replace('a' * 16, 'd' * 16))
+                             for a in first['assets']])
+        self.git('revert', '--no-edit', 'HEAD')
+        self.fixtures['repos/xunzhou/codex-nix/releases/latest'] = wrong
+        for listing in ([first, wrong], [wrong, first]):
+            self.fixtures['repos/xunzhou/codex-nix/releases?per_page=100&page=1'] = listing
+            self.save()
+            error = self.run_probe('--event', 'schedule', '--claim', success=False)
+            self.assertIn('Latest needs reconciliation', error.stderr)
+            self.assertNotIn('-attempt-', self.git('ls-remote', '--refs', 'origin'))
+
+            self.assertIn(f"matching={first['tag_name']} latest={wrong_tag}", error.stderr)
+        for unsafe in ('invalid', wrong_tag + '\n::error::untrusted', 'x' * 200):
+            self.fixtures['repos/xunzhou/codex-nix/releases/latest'] = dict(wrong, tag_name=unsafe)
+            self.save()
+            error = self.run_probe('--event', 'schedule', '--claim', success=False)
+            self.assertEqual(error.stderr.strip(), f"Latest needs reconciliation: matching={first['tag_name']} latest=unrecognized. No build authorized.")
+
+    def test_same_published_version_has_only_three_gets_and_false_job_output(self):
         self.published_pin()
         self.commit_push_change('README.md', 'AGENTS.md', 'PATCHES.md', 'scripts/publish-release.py',
                                 'tests/update-probe.py', '.github/workflows/update.yml')
         output = self.root / 'noop-output'
         self.assertFalse(self.run_probe('--event', 'schedule', '--claim', '--output', str(output))['build'])
         self.assertIn('build=false\n', output.read_text())
-        self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 2)
+        self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 3)
         self.assertFalse(Path(self.env['PUSH_GETS']).exists())
         self.assertNotIn('-attempt-', self.git('ls-remote', '--refs', 'origin'))
 
