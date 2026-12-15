@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "default_version": "0.177.4",
+  "default_version": "0.178.0",
   "release_repository": "xunzhou/codex-nix",
   "build": {
     "binaries": {
@@ -188,6 +188,28 @@
         "0.177.0/build-identity.patch"
       ],
       "cargo_hash": "sha256-VhI0Y14sF+WoMW8TF6tJe1/Km1qcJ0P582tU1Z3zsqs="
+    },
+    "0.178.0": {
+      "profile": "v8-152.2.0",
+      "source": {
+        "url": "https://github.com/openai/codex/archive/refs/tags/rust-v0.178.0.tar.gz",
+        "sha256": "44a68c4466567396139c47c29b8e7f254f19eaf442e989246f3d06396720410a",
+        "nar_hash": "sha256-ls/Hb3jtxm2XpWPpIh3cDmAgs0PDv65oMxF1vXmSkLQ="
+      },
+      "patches": [
+        "0.178.0/live-palette-refresh.patch",
+        "0.178.0/double-esc-interrupt.patch",
+        "0.178.0/external-editor-reference.patch",
+        "0.178.0/runtime-add-dir.patch",
+        "0.178.0/toggle-turn-details.patch",
+        "0.178.0/model-cycle.patch",
+        "0.178.0/permission-cycle.patch",
+        "0.178.0/draft-stash.patch",
+        "0.178.0/relevant-details.patch",
+        "0.178.0/model-options.patch",
+        "0.178.0/build-identity.patch"
+      ],
+      "cargo_hash": "sha256-X6rgy9ZvkJ4GN/eRWI27JNqSjzdhFUaQMR9JqZCuKIU="
     }
   }
 }
