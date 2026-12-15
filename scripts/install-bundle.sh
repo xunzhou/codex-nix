@@ -82,7 +82,7 @@ verify_installed_output() {
   local actual_version
 
   [[ -x "$CODEX_BUNDLE_OUTPUT_PATH/bin/codex" ]] || fail 'Codex executable is missing'
-  actual_version=$("$CODEX_BUNDLE_OUTPUT_PATH/bin/codex" --version) ||
+  actual_version=$("$CODEX_BUNDLE_OUTPUT_PATH/bin/codex" -V) ||
     fail 'Codex executable version command failed'
   [[ "$actual_version" == "codex-cli $CODEX_BUNDLE_VERSION" ]] ||
     fail 'Codex executable version mismatch'

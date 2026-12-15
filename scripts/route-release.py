@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Select one release build and import only that attempt's verified artifacts."""
 
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -70,12 +71,12 @@ class Actions:
                         'Accept': 'application/vnd.github+json',
                         'X-GitHub-Api-Version': '2022-11-28'}
 
-    def request(self, path, body=None):
+    def request(self, path, body=None, *, attempts=4, timeout=20):
         data = json.dumps(body).encode() if body is not None else None
         req = Request(self.root + path, data=data, headers=self.headers)
-        for attempt in range(4):
+        for attempt in range(attempts):
             try:
-                with urlopen(req, timeout=20) as response:
+                with urlopen(req, timeout=timeout) as response:
                     payload = response.read()
                     return json.loads(payload) if payload.strip() else {}
             except HTTPError as error:
@@ -84,7 +85,7 @@ class Actions:
             except (URLError, OSError, ValueError):
                 if data is not None:
                     raise Unavailable() from None
-            if attempt < 3:
+            if attempt + 1 < attempts:
                 time.sleep(2 ** attempt)
         raise Unavailable()
 
@@ -151,9 +152,11 @@ def completed_result(api, run_id, title, job):
     if run.get('status') != 'completed' or run.get('conclusion') != job['conclusion']:
         raise Indeterminate('Build completion could not be verified.')
     if job['conclusion'] == 'success':
-        return run_id
-    print('::notice::Build stopped before compilation. Continuing on the hosted runner.')
-    return 0
+        return run_id, 'Selected build completed. Artifact verification follows.'
+    if any(step['name'] == 'Checkout candidate source' and step['conclusion'] == 'failure'
+           for step in job['steps']):
+        return 0, 'Candidate checkout failed before compilation.'
+    return 0, 'Candidate download failed before compilation.'
 
 
 def monitor(api, run_id, title, clock=time.monotonic, sleep=time.sleep):
@@ -200,7 +203,7 @@ def monitor(api, run_id, title, clock=time.monotonic, sleep=time.sleep):
 
 def select(api, inputs):
     if not any(available(runner) for runner in api.runners()):
-        return 0
+        return 0, 'No eligible runner was idle.'
     title = f"Source {inputs['source_run_id']} attempt {inputs['source_attempt']}"
     try:
         reply = api.request('/actions/workflows/release-build.yml/dispatches',
@@ -259,21 +262,80 @@ def import_assets(api, run_id, sha, version, root):
             (staging / kind).rename(root / f'{kind}-assets')
 
 
+def previous_public_route(api, current):
+    """Sample recent successful public builds. Never use history to select a runner."""
+    def read(path):
+        return api.request('/actions/' + path, attempts=1, timeout=3)
+
+    runs = read('workflows/update.yml/runs?branch=main&status=success&per_page=100')
+    # Most successful scheduled runs are short no-op probes. Limit job reads even
+    # when queued probes appear long-running or older workflow names differ.
+    inspected = 0
+    for run in runs['workflow_runs']:
+        run_id = run['id']
+        if type(run_id) is not int or run_id == current:
+            continue
+        elapsed = datetime.fromisoformat(run['updated_at']) - datetime.fromisoformat(run['run_started_at'])
+        if elapsed.total_seconds() < 60:
+            continue
+        jobs = read(f'runs/{run_id}/jobs')['jobs']
+        for job in jobs:
+            if job['name'] != 'Build once and prepare both release formats' or job['conclusion'] != 'success':
+                continue
+            steps = {step['name']: step['conclusion'] for step in job['steps']}
+            selection = steps.get('Import verified build artifacts'), steps.get('Install Nix')
+            if selection == ('skipped', 'success'):
+                return 'hosted', run_id
+            if selection == ('success', 'skipped'):
+                return 'import', run_id
+        inspected += 1
+        if inspected >= 4:
+            break
+    return None
+
+
+def report_route(env, run_id, reason):
+    """Emit only fixed labels and a public run number, never service identifiers."""
+    level = 'notice'
+    message = f"x86_64 build: {'artifact import' if run_id else 'GitHub-hosted'}. {reason}"
+    if not run_id and env.get('BUILD_REPOSITORY') and env.get('BUILD_DISPATCH_TOKEN'):
+        message += ' Using hosted fallback.'
+        try:
+            api = Actions('xunzhou/codex-nix', env['ROUTE_HISTORY_TOKEN'])
+            previous = previous_public_route(api, int(env['SOURCE_RUN_ID']))
+        except Exception:
+            # Even an unexpected API shape must not affect the release.
+            message += ' Public routing history unavailable.'
+        else:
+            if previous and previous[0] == 'hosted':
+                level = 'warning'
+                message += (f' Repeated hosted routing (also public run {previous[1]}).'
+                            ' Check runner availability and recent build failures.')
+    print(f'::{level}::{message}')
+    if env.get('GITHUB_STEP_SUMMARY'):
+        try:
+            with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                print(f'### Release routing\n\n{message}', file=summary)
+        except OSError:
+            print('::notice::Release routing summary unavailable.')
+
+
 def main(mode):
     env = os.environ
     if mode == 'select':
-        run_id = 0
+        run_id, reason = 0, 'Using default build configuration.'
         if env.get('BUILD_REPOSITORY') and env.get('BUILD_DISPATCH_TOKEN'):
             try:
                 api = Actions(env['BUILD_REPOSITORY'], env['BUILD_DISPATCH_TOKEN'])
                 inputs = {key: env[key.upper()] for key in
                           ('source_run_id', 'source_base', 'source_sha', 'bundle_sha256', 'version')}
                 inputs['source_attempt'] = env['GITHUB_RUN_ATTEMPT']
-                run_id = select(api, inputs)
+                run_id, reason = select(api, inputs)
             except Unavailable:
-                print('::notice::Build service unavailable. Using the hosted build.')
+                reason = 'Build service unavailable before dispatch.'
         with open(env['GITHUB_OUTPUT'], 'a') as output:
             print(f'run_id={run_id}', file=output)
+        report_route(env, run_id, reason)
     elif mode == 'import':
         api = Actions(env['BUILD_REPOSITORY'], env['BUILD_DISPATCH_TOKEN'])
         import_assets(api, int(env['BUILD_RUN_ID']), env['SOURCE_SHA'], env['VERSION'],

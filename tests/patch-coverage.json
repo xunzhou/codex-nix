@@ -1,0 +1,43 @@
+{
+  "live-palette-refresh.patch": [
+    "codex-tui::palette_refresh_signal_waits_for_resume_and_queued_input",
+    "codex-tui::palette_refresh_preserves_theme_selected_after_startup",
+    "codex-tui::palette_refresh_updates_syntax_and_invalidates_caches"
+  ],
+  "double-esc-interrupt.patch": [
+    "codex-tui::double_esc_ignores_release_and_autorepeat",
+    "codex-tui::double_esc_resets_on_timeout_other_input_and_turn_boundary"
+  ],
+  "external-editor-reference.patch": [
+    "codex-config::external_editor_reference_is_opt_in",
+    "codex-tui::external_editor_reference_app_returns_only_unsent_reply_and_recovers_failure",
+    "codex-tui::external_editor_reference_uses_only_active_conversation"
+  ],
+  "runtime-add-dir.patch": [
+    "codex-tui::add_dir_requires_confirmation_and_resolves_relative_paths",
+    "codex-tui::add_dir_acknowledged_grant_updates_next_turn_and_cached_roots",
+    "codex-core::add_dir_grant_preserves_profile_and_enforces_protected_paths",
+    "codex-core::add_dir_grant_rejects_changed_symlink_identity"
+  ],
+  "toggle-turn-details.patch": [
+    "codex-tui::browsing_requires_fresh_escape_presses_and_ignores_confirmation_repeats"
+  ],
+  "model-cycle.patch": [
+    "codex-tui::model_cycle_wraps_and_skips_hidden_choices"
+  ],
+  "permission-cycle.patch": [
+    "codex-tui::permission_shortcuts_cycle_builtin_modes",
+    "codex-tui::permission_shortcuts_respect_managed_mode_requirements"
+  ],
+  "draft-stash.patch": [
+    "codex-tui::stash_restores_rich_drafts_in_reverse_order_and_never_evicts"
+  ],
+  "relevant-details.patch": [
+    "codex-tui::relevant_details_keep_failures_edits_approvals_and_last_result"
+  ],
+  "model-options.patch": [
+    "codex-tui::previous_model_replays_the_prior_effort_and_swaps_back",
+    "codex-tui::one_turn_selection_survives_empty_input_and_restores_after_admission",
+    "codex-tui::once_rejects_invalid_settings_and_can_be_cancelled"
+  ]
+}

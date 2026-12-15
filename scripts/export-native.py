@@ -44,7 +44,7 @@ def export(package, output, version):
         (bundle / "bundle.json").write_text(json.dumps({"key": key, "version": version}))
         if not native.valid_bundle(bundle, version, spec["markers"], spec["binaries"]):
             raise ValueError("exported binary pair failed bundle verification")
-        actual = subprocess.check_output([str(bundle / "codex"), "--version"], text=True).strip()
+        actual = subprocess.check_output([str(bundle / "codex"), "-V"], text=True).strip()
         if actual != f"codex-cli {version}":
             raise ValueError(f"unexpected Codex version: {actual}")
         native.smoke_bundle(bundle, spec)

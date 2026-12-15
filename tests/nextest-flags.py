@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -14,7 +15,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 SELECTORS = ('esc', 'escape_closes', 'backtrack_esc', 'vim_escape_recovery',
              'palette_refresh', 'hook_status_reflows', 'running_hooks_fit',
-             'compaction_status', 'usage_notice', 'add_dir_confirmation', 'external_editor_reference')
+             'compaction_status', 'usage_notice', 'add_dir_confirmation', 'external_editor_reference',
+             'stash_restores', 'previous_model_replays', 'one_turn_selection',
+             'once_rejects', 'relevant_details_keep', 'browsing_requires_fresh_escape')
 
 
 def attributes_for(attribute):
@@ -26,7 +29,14 @@ def attributes_for(attribute):
 
 def main():
     attributes = attributes_for('codex')
-    shared_precheck = attributes_for('codex.prTests')['preCheck']
+    pr = attributes_for('codex.prTests')
+    shared_precheck = pr['preCheck']
+    if not attributes.get('postCheck') or attributes['postCheck'] != pr.get('postCheck'):
+        raise SystemExit('release and PR builds must verify patch coverage')
+    required = json.loads((ROOT / 'tests/patch-coverage.json').read_text())
+    manifest = json.loads((ROOT / 'build.json').read_text())
+    patches = manifest['releases'][manifest['default_version']]['patches']
+    check = runpy.run_path(str(ROOT / 'scripts/patch-coverage.py'))['check']
     if not attributes['preCheck'].startswith(shared_precheck):
         raise SystemExit('release and PR builds must use the same nextest setup')
     if attributes['cargoBuildType'] != 'release' or attributes['cargoCheckType'] != 'ci-test':
@@ -56,6 +66,11 @@ def main():
             '#[test] fn add_dir_policy() {}\n'
             '#[test] fn esc_core_unrelated() { panic!("core Escape test selected"); }\n'
             '#[test] fn usage_notice_core_unrelated() { panic!("core usage test selected"); }\n')
+        for tests in required.values():
+            for test in tests:
+                package, name = test.split('::')
+                with (fixture / package.removeprefix('codex-') / 'lib.rs').open('a') as source:
+                    source.write(f'#[test] fn {name}() {{}}\n')
         environment = dict(os.environ, CARGO=shutil.which('cargo'),
                            CARGO_HOME=str(fixture / 'cargo-home'),
                            CARGO_TARGET_DIR=str(fixture / 'target'),
@@ -84,9 +99,30 @@ def main():
             result = subprocess.run(command, cwd=fixture, env=environment,
                                     capture_output=True, text=True)
             output = result.stdout + result.stderr
-            expected = len(SELECTORS) + 3  # Nested Escape, core policy, editor config.
+            expected = len(SELECTORS) + sum(map(len, required.values())) + 3  # Nested Escape, core policy, editor config.
             if result.returncode or not re.search(rf'{expected} tests run:\s+{expected} passed', output):
                 raise SystemExit('nextest flag preflight failed:\n' + output)
+            if cores == '1':
+                listing = json.loads(subprocess.check_output([
+                    'cargo', 'nextest', 'list', '--message-format', 'json', '--target', host,
+                    '--offline', '--cargo-profile', attributes['cargoCheckType'],
+                    '--user-config-file', 'none', *flags, '--'], cwd=fixture, env=environment))
+                check(required, patches, listing)
+                # A matching name alone is insufficient if the runner skips the test.
+                suite = listing['rust-suites']['codex-tui']['testcases']
+                name = next(t.split('::')[1] for tests in required.values()
+                            for t in tests if t.startswith('codex-tui::'))
+                for override in ({'ignored': True}, {'filter-match': {'status': 'mismatch'}}):
+                    original = suite[name]
+                    suite[name] = original | override
+                    try:
+                        check(required, patches, listing)
+                    except ValueError as error:
+                        if name not in str(error):
+                            raise
+                    else:
+                        raise SystemExit('patch coverage accepted an unselected test')
+                    suite[name] = original
             print(f'nextest flag preflight ({cores} cores): all {expected} selected tests passed; unrelated tests excluded')
 
 

@@ -47,10 +47,36 @@ index 444a11d8bb049a6cfde9d4267ca032c4052c6a3b..4eaf48ea0dbc5b01d5cdc11d3e74aaab
              self.app_event_tx.send(AppEvent::ApplyPermissionShortcut {
                  thread_id,
 diff --git a/codex-rs/tui/src/chatwidget/tests/permission_shortcuts_tests.rs b/codex-rs/tui/src/chatwidget/tests/permission_shortcuts_tests.rs
-index d8a4fe081e74f8a2db7a7fa340abe52f7c2f1c38..703e5b43f8c16c72984985faf477e66843a433ce 100644
+index d8a4fe081e74f8a2db7a7fa340abe52f7c2f1c38..781fc52c313158f907b2cf6958d6eac3e9edec60 100644
 --- a/codex-rs/tui/src/chatwidget/tests/permission_shortcuts_tests.rs
 +++ b/codex-rs/tui/src/chatwidget/tests/permission_shortcuts_tests.rs
-@@ -78,15 +78,49 @@ async fn permission_shortcuts_cycle_builtin_modes() {
+@@ -35,6 +35,7 @@
+                 base_layout,
+                 ..KeyEvent::new(KeyCode::Char('с'), KeyModifiers::CONTROL)
+             });
++            assert!(!chat.bottom_pane.has_active_view());
+             assert!(
+                 !std::iter::from_fn(|| events.try_recv().ok())
+                     .any(|event| matches!(event, AppEvent::ApplyPermissionShortcut { .. })),
+@@ -42,6 +43,17 @@
+             );
+         }
+         chat.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
++        if action == "previous_permission_mode" {
++            assert!(chat.bottom_pane.has_active_view());
++            assert!(events.try_recv().is_err(), "Full Access requires confirmation");
++            chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
++            assert_matches!(
++                events.try_recv(),
++                Ok(AppEvent::SelectPermissionProfile(selection))
++                    if selection.profile_id == ":danger-full-access"
++            );
++            continue;
++        }
+         assert!(
+             std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                 event,
+@@ -78,15 +90,49 @@ async fn permission_shortcuts_cycle_builtin_modes() {
      chat.turn_lifecycle.agent_turn_running = true;
      for (current, reviewer, key, expected, next_reviewer) in [
          (":workspace", User, KeyCode::F(8), ":workspace", AutoReview),
@@ -106,7 +132,7 @@ index d8a4fe081e74f8a2db7a7fa340abe52f7c2f1c38..703e5b43f8c16c72984985faf477e668
          chat.config
              .permissions
              .set_permission_profile_from_session_snapshot(PermissionProfileSnapshot::active(
-@@ -96,6 +130,21 @@ async fn permission_shortcuts_cycle_builtin_modes() {
+@@ -96,6 +142,21 @@ async fn permission_shortcuts_cycle_builtin_modes() {
              .expect("set current profile");
          chat.config.approvals_reviewer = reviewer;
          chat.handle_key_event(KeyEvent::from(key));
@@ -128,7 +154,7 @@ index d8a4fe081e74f8a2db7a7fa340abe52f7c2f1c38..703e5b43f8c16c72984985faf477e668
          chat.handle_key_event(KeyEvent::from(key));
          let AppEvent::ApplyPermissionShortcut {
              thread_id: target,
-@@ -126,6 +175,11 @@ async fn permission_shortcuts_cycle_builtin_modes() {
+@@ -126,6 +187,11 @@ async fn permission_shortcuts_cycle_builtin_modes() {
      }
      #[cfg(target_os = "windows")]
      {
@@ -140,7 +166,7 @@ index d8a4fe081e74f8a2db7a7fa340abe52f7c2f1c38..703e5b43f8c16c72984985faf477e668
          chat.set_windows_sandbox_mode(/*mode*/ None);
          chat.config
              .permissions
-@@ -179,7 +233,7 @@ async fn permission_shortcuts_respect_managed_mode_requirements() {
+@@ -179,7 +245,7 @@ async fn permission_shortcuts_respect_managed_mode_requirements() {
      for requirements in [
          serde_json::json!({"allowedApprovalsReviewers": ["auto_review"]}),
          serde_json::json!({"autoReview": {"requiredOnModels": [chat.current_model()]}}),

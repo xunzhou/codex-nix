@@ -1,0 +1,483 @@
+diff --git a/codex-rs/tui/src/app/config_panel.rs b/codex-rs/tui/src/app/config_panel.rs
+index 0900035448a64cefbba5d61f5b9e34fb54cdcf35..3a5f02cd1069b9fccb87b0a77bcd75e44fb2e730 100644
+--- a/codex-rs/tui/src/app/config_panel.rs
++++ b/codex-rs/tui/src/app/config_panel.rs
+@@ -160,6 +160,15 @@ impl App {
+         };
+ 
+         preference.adopt(&mut self.local_settings.tui, &resolved.tui);
++        if matches!(
++            preference,
++            ConfigPreference::Toggle {
++                setting: ConfigToggle::CollapseTurnDetails,
++                ..
++            }
++        ) {
++            self.local_settings.turn_detail_override = None;
++        }
+         self.chat_widget
+             .apply_config_preference(preference, &resolved.tui);
+         if matches!(
+diff --git a/codex-rs/tui/src/app/owned_transcript.rs b/codex-rs/tui/src/app/owned_transcript.rs
+index e912d699c11680637bbecf5493e8d7bbc2dacd59..26c20daf22c8d690dea594507b01de9e881fca59 100644
+--- a/codex-rs/tui/src/app/owned_transcript.rs
++++ b/codex-rs/tui/src/app/owned_transcript.rs
+@@ -188,7 +188,7 @@ impl ThreadView {
+         let active = chat_widget.active_activity_cell();
+         let summary = view.sync_live_tool_summary(
+             &self.transcript_cells,
+-            settings.tui.collapse_turn_details,
++            settings.turn_detail_mode(),
+             active,
+         );
+         let active_key = chat_widget.active_cell_transcript_key();
+@@ -1694,9 +1694,9 @@ impl App {
+                 && self.chat_widget.no_modal_or_popup_active()
+                 && !self.backtrack.overlay_preview_active
+             {
+-                let collapse = !self.local_settings.tui.collapse_turn_details;
+-                self.local_settings.tui.collapse_turn_details = collapse;
+-                self.chat_widget.flash_turn_details(collapse);
++                let mode = self.local_settings.turn_detail_mode().next();
++                self.local_settings.turn_detail_override = Some(mode);
++                self.chat_widget.flash_turn_details(mode);
+                 tui.frame_requester().schedule_frame();
+                 return Ok(true);
+             }
+diff --git a/codex-rs/tui/src/app/owned_transcript_browsing_tests.rs b/codex-rs/tui/src/app/owned_transcript_browsing_tests.rs
+index 9081d863026914f2dd6e014767bdb55b6aeed061..7ac0e3ded684587adcb8e724ac173380867ee6e2 100644
+--- a/codex-rs/tui/src/app/owned_transcript_browsing_tests.rs
++++ b/codex-rs/tui/src/app/owned_transcript_browsing_tests.rs
+@@ -434,11 +434,16 @@ async fn browsing_requires_fresh_escape_presses_and_ignores_confirmation_repeats
+     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+     let mut tui = crate::tui::test_support::make_test_tui()?;
+     tui.set_owned_screen(/*owned*/ true)?;
+-    let initial_collapse = app.local_settings.tui.collapse_turn_details;
+-    for expected in [!initial_collapse, initial_collapse] {
++    use crate::local_settings::TurnDetailMode;
++    app.local_settings.tui.collapse_turn_details = true;
++    for expected in [
++        TurnDetailMode::Relevant,
++        TurnDetailMode::Full,
++        TurnDetailMode::Compact,
++    ] {
+         app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::F(6).into()))
+             .await?;
+-        assert_eq!(app.local_settings.tui.collapse_turn_details, expected);
++        assert_eq!(app.local_settings.turn_detail_mode(), expected);
+     }
+     app.transcript_view
+         .set_presentation(/*detailed*/ true, HistoryRenderMode::Rich);
+@@ -541,8 +546,8 @@ async fn browsing_requires_fresh_escape_presses_and_ignores_confirmation_repeats
+         .await?;
+     assert!(!app.backtrack.overlay_preview_active);
+     assert_eq!(
+-        app.local_settings.tui.collapse_turn_details,
+-        initial_collapse
++        app.local_settings.turn_detail_mode(),
++        TurnDetailMode::Compact
+     );
+     assert!(app.key_chord_matcher.is_pending());
+     app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::F(7).into()))
+diff --git a/codex-rs/tui/src/chatwidget/interaction.rs b/codex-rs/tui/src/chatwidget/interaction.rs
+index 592fbac03beba1f514a67502a33a8b8131152a16..99314af24ac9dfe594b8d4252dab59abff6497bf 100644
+--- a/codex-rs/tui/src/chatwidget/interaction.rs
++++ b/codex-rs/tui/src/chatwidget/interaction.rs
+@@ -21,11 +21,12 @@ pub(crate) enum KeyEventAction {
+ }
+ 
+ impl ChatWidget {
+-    pub(crate) fn flash_turn_details(&mut self, collapsed: bool) {
+-        let message = if collapsed {
+-            "Turn details collapsed"
+-        } else {
+-            "Turn details expanded"
++    pub(crate) fn flash_turn_details(&mut self, mode: crate::local_settings::TurnDetailMode) {
++        use crate::local_settings::TurnDetailMode;
++        let message = match mode {
++            TurnDetailMode::Compact => "Turn details · compact",
++            TurnDetailMode::Relevant => "Turn details · relevant",
++            TurnDetailMode::Full => "Turn details · full",
+         };
+         self.bottom_pane
+             .show_footer_flash(message.into(), Duration::from_secs(2));
+diff --git a/codex-rs/tui/src/exec_cell/model.rs b/codex-rs/tui/src/exec_cell/model.rs
+index fe43ee3f533141f052aebc5ca6c45455e74f07e3..a0579c15321c48ddc38b2cff936aff2027c91588 100644
+--- a/codex-rs/tui/src/exec_cell/model.rs
++++ b/codex-rs/tui/src/exec_cell/model.rs
+@@ -180,6 +180,17 @@ impl ExecCell {
+         true
+     }
+ 
++    pub(crate) fn has_successful_result(&self) -> bool {
++        !self.is_active()
++            && !self.is_exploring_cell()
++            && self.iter_calls().any(|call| {
++                !call.is_user_shell_command()
++                    && call.output.as_ref().is_some_and(|output| {
++                        output.exit_code == 0 && !output.aggregated_output.is_empty()
++                    })
++            })
++    }
++
+     pub(crate) fn should_flush(&self) -> bool {
+         // Exploration stays open for adjacent calls, including after a failed read/list/search.
+         !self.is_exploring_cell() && self.group.calls.iter().all(|c| c.duration.is_some())
+diff --git a/codex-rs/tui/src/exec_cell/render.rs b/codex-rs/tui/src/exec_cell/render.rs
+index 1e3c6fee3398804aa538e2531ee4ff62d90e1b6c..6b7bb1a0e970368c92dc2f9a8176697790b3349e 100644
+--- a/codex-rs/tui/src/exec_cell/render.rs
++++ b/codex-rs/tui/src/exec_cell/render.rs
+@@ -210,6 +210,14 @@ fn activity_marker(start_time: Option<Instant>, animations_enabled: bool) -> Spa
+ }
+ 
+ impl HistoryCell for ExecCell {
++    fn is_turn_highlight(&self) -> bool {
++        self.iter_calls().any(|call| {
++            call.output
++                .as_ref()
++                .is_some_and(|output| output.exit_code != 0)
++        })
++    }
++
+     fn append_reasoning(&mut self, cell: Box<dyn HistoryCell>) -> Result<(), Box<dyn HistoryCell>> {
+         if self.is_exploring_cell() {
+             self.group.push_detail(std::sync::Arc::from(cell));
+diff --git a/codex-rs/tui/src/history_cell/computer_activity.rs b/codex-rs/tui/src/history_cell/computer_activity.rs
+index fd51d9fb08a8134bbf9354d3ee4c3bf3b12d32a9..0c0bf6549afbfa517652e454af6f3941c4c77b8e 100644
+--- a/codex-rs/tui/src/history_cell/computer_activity.rs
++++ b/codex-rs/tui/src/history_cell/computer_activity.rs
+@@ -119,6 +119,10 @@ fn error_preview(call: &McpToolCallCell) -> Option<&str> {
+ }
+ 
+ impl HistoryCell for ComputerActivityCell {
++    fn is_turn_highlight(&self) -> bool {
++        self.group.calls.iter().any(HistoryCell::is_turn_highlight)
++    }
++
+     fn tool_call_labels(&self) -> Vec<String> {
+         self.group
+             .calls
+diff --git a/codex-rs/tui/src/history_cell/dynamic.rs b/codex-rs/tui/src/history_cell/dynamic.rs
+index f6ca54451637035e1f7cc510dec4c169803e5fd1..e3b5744fe2a29c83dace405486a2e5e8aad00a23 100644
+--- a/codex-rs/tui/src/history_cell/dynamic.rs
++++ b/codex-rs/tui/src/history_cell/dynamic.rs
+@@ -173,6 +173,16 @@ impl DynamicToolCallData {
+ }
+ 
+ impl HistoryCell for DynamicToolCallCell {
++    fn is_turn_highlight(&self) -> bool {
++        matches!(
++            self.data
++                .read()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .status,
++            DynamicToolCallStatus::Failed
++        )
++    }
++
+     fn tool_call_labels(&self) -> Vec<String> {
+         let data = self
+             .data
+diff --git a/codex-rs/tui/src/history_cell/mcp.rs b/codex-rs/tui/src/history_cell/mcp.rs
+index 3180c5c498b4422105e814d295126ee8d93773dd..848d44e379f01a95a62cec664e7748e6812f395d 100644
+--- a/codex-rs/tui/src/history_cell/mcp.rs
++++ b/codex-rs/tui/src/history_cell/mcp.rs
+@@ -351,6 +351,10 @@ impl McpToolCallCell {
+ }
+ 
+ impl HistoryCell for McpToolCallCell {
++    fn is_turn_highlight(&self) -> bool {
++        self.success() == Some(false)
++    }
++
+     fn tool_call_labels(&self) -> Vec<String> {
+         let verb = match self.success() {
+             Some(true) => "Called",
+diff --git a/codex-rs/tui/src/history_cell/mod.rs b/codex-rs/tui/src/history_cell/mod.rs
+index 2d88841a02d25090c950fcc79466d9f3a54a801e..f74811e0d6b6d34dce24e25abe39fd1fe99b27ca 100644
+--- a/codex-rs/tui/src/history_cell/mod.rs
++++ b/codex-rs/tui/src/history_cell/mod.rs
+@@ -259,6 +259,11 @@ pub(crate) trait HistoryCell: std::fmt::Debug + Send + Sync + Any {
+         }
+     }
+ 
++    /// Keep diagnostics and edits in their native rows in the relevant transcript.
++    fn is_turn_highlight(&self) -> bool {
++        false
++    }
++
+     /// Output-free descriptions of individual tool invocations, in transcript order.
+     fn tool_call_labels(&self) -> Vec<String> {
+         Vec::new()
+diff --git a/codex-rs/tui/src/history_cell/patches.rs b/codex-rs/tui/src/history_cell/patches.rs
+index 8191cdce08c123002e8f409c5695de0140a5db98..218fecf40af5237274fc320232feb45744e035c9 100644
+--- a/codex-rs/tui/src/history_cell/patches.rs
++++ b/codex-rs/tui/src/history_cell/patches.rs
+@@ -26,6 +26,10 @@ impl PatchHistoryCell {
+ }
+ 
+ impl HistoryCell for PatchHistoryCell {
++    fn is_turn_highlight(&self) -> bool {
++        true
++    }
++
+     fn tool_call_labels(&self) -> Vec<String> {
+         let mut paths = self.changes.keys();
+         let label = match (paths.next(), paths.next()) {
+@@ -106,6 +110,10 @@ pub(crate) struct PatchFailureCell {
+ }
+ 
+ impl HistoryCell for PatchFailureCell {
++    fn is_turn_highlight(&self) -> bool {
++        true
++    }
++
+     fn tool_call_labels(&self) -> Vec<String> {
+         vec!["Failed to apply patch".into()]
+     }
+@@ -338,6 +346,10 @@ impl PendingGeneratedImages {
+ }
+ 
+ impl HistoryCell for ImageGenerationHistoryCell {
++    fn is_turn_highlight(&self) -> bool {
++        self.failed
++    }
++
+     fn tool_call_labels(&self) -> Vec<String> {
+         if self.is_turn_output() {
+             return Vec::new();
+diff --git a/codex-rs/tui/src/local_settings.rs b/codex-rs/tui/src/local_settings.rs
+index e7665afa7f29c74634057854f982278e9d89425a..ae54a378475606500c7286c05d59da20805f582f 100644
+--- a/codex-rs/tui/src/local_settings.rs
++++ b/codex-rs/tui/src/local_settings.rs
+@@ -18,10 +18,34 @@ use codex_config::types::Notice;
+ use codex_config::types::Tui;
+ use codex_utils_absolute_path::AbsolutePathBuf;
+ 
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(crate) enum TurnDetailMode {
++    Compact,
++    Relevant,
++    Full,
++}
++
++impl From<bool> for TurnDetailMode {
++    fn from(collapse: bool) -> Self {
++        if collapse { Self::Compact } else { Self::Full }
++    }
++}
++
++impl TurnDetailMode {
++    pub(crate) fn next(self) -> Self {
++        match self {
++            Self::Compact => Self::Relevant,
++            Self::Relevant => Self::Full,
++            Self::Full => Self::Compact,
++        }
++    }
++}
++
+ #[derive(Clone, Debug, PartialEq)]
+ pub(crate) struct LocalSettings {
+     pub(crate) audio: Result<codex_config::config_toml::RealtimeAudioToml, String>,
+     pub(crate) tui: Tui,
++    pub(crate) turn_detail_override: Option<TurnDetailMode>,
+     pub(crate) transcript_mode: TranscriptMode,
+     pub(crate) history: History,
+     pub(crate) notices: Notice,
+@@ -31,6 +55,11 @@ pub(crate) struct LocalSettings {
+ }
+ 
+ impl LocalSettings {
++    pub(crate) fn turn_detail_mode(&self) -> TurnDetailMode {
++        self.turn_detail_override
++            .unwrap_or_else(|| self.tui.collapse_turn_details.into())
++    }
++
+     pub(crate) fn conversation_width(&self, available_width: u16) -> u16 {
+         self.tui
+             .max_conversation_width
+@@ -68,6 +97,7 @@ impl LocalSettings {
+                 tui.alternate_screen != codex_config::types::AltScreenMode::Never,
+             ),
+             tui,
++            turn_detail_override: None,
+             history: config.history.clone().unwrap_or_default(),
+             notices: config.notice.clone().unwrap_or_default(),
+             custom_notification_filters: custom_notification_filters(&bootstrap.config_layer_stack),
+diff --git a/codex-rs/tui/src/transcript_view/turn_details.rs b/codex-rs/tui/src/transcript_view/turn_details.rs
+index 74b27faee883c7db3420769515aabf5bcc91f03e..a7d8fe8405f23777899a0c73ab3f5b8dfde364f0 100644
+--- a/codex-rs/tui/src/transcript_view/turn_details.rs
++++ b/codex-rs/tui/src/transcript_view/turn_details.rs
+@@ -9,6 +9,7 @@ use crate::history_cell::FinalMessageSeparator;
+ use crate::history_cell::ReasoningSummaryCell;
+ use crate::history_cell::UserHistoryCell;
+ use crate::history_cell::WebSearchCell;
++use crate::local_settings::TurnDetailMode;
+ use codex_protocol::models::MessagePhase;
+ 
+ #[derive(Clone)]
+@@ -68,6 +69,7 @@ impl TurnRow {
+ pub(super) struct TurnDetails {
+     // Rows follow canonical cell order, followed by one slot for the live tail.
+     rows: Vec<Entry>,
++    relevant: bool,
+     start: usize,
+     source: Option<(usize, Option<EntryKey>)>,
+     live: (Vec<String>, Vec<String>),
+@@ -196,6 +198,7 @@ impl TurnDetails {
+         let mut completion = None;
+         let mut separator = None;
+         let mut fold = false;
++        let mut showed_result = false;
+         let mut hidden_count = 0;
+         let mut searches = std::collections::HashSet::new();
+         for (index, cell) in cells.iter().enumerate().rev() {
+@@ -220,6 +223,20 @@ impl TurnDetails {
+             }
+             let markdown = any.downcast_ref::<AgentMarkdownCell>();
+             let phase = markdown.and_then(|message| message.phase.as_ref());
++            // A highlight must break the neighboring group as well as escape prompt folding.
++            // Walk backwards to retain one final successful result without scoring command text.
++            if self.relevant {
++                let last_result = fold
++                    && !showed_result
++                    && any
++                        .downcast_ref::<crate::exec_cell::ExecCell>()
++                        .is_some_and(crate::exec_cell::ExecCell::has_successful_result);
++                showed_result |= last_result;
++                if cell.is_turn_highlight() || last_result {
++                    group.finish(rows, cells);
++                    continue;
++                }
++            }
+             let calls = cell.tool_call_labels();
+             if let Some(done) = any.downcast_ref::<FinalMessageSeparator>() {
+                 // /review can complete another turn under the same prompt.
+@@ -230,6 +247,7 @@ impl TurnDetails {
+                     separator = Some((index, done));
+                 }
+                 fold = false;
++                showed_result = false;
+             } else if phase == Some(&MessagePhase::FinalAnswer)
+                 || (!fold
+                     && separator.is_some()
+@@ -327,10 +345,10 @@ impl TranscriptView {
+     pub(crate) fn sync_live_tool_summary(
+         &mut self,
+         cells: &[Arc<dyn HistoryCell>],
+-        enabled: bool,
++        mode: impl Into<TurnDetailMode>,
+         active: Option<&dyn HistoryCell>,
+     ) -> (Option<TurnRow>, bool) {
+-        self.sync_turn_details(cells, enabled, active);
++        self.sync_turn_details(cells, mode, active);
+         let summary = self.turn_row(cells, cells.len());
+         let ids = summary.as_ref().map_or_else(
+             || active.map_or_else(Vec::new, HistoryCell::activity_ids),
+@@ -352,10 +370,15 @@ impl TranscriptView {
+     pub(crate) fn sync_turn_details(
+         &mut self,
+         cells: &[Arc<dyn HistoryCell>],
+-        enabled: bool,
++        mode: impl Into<TurnDetailMode>,
+         active: Option<&dyn HistoryCell>,
+     ) {
+-        if self.turn_details.is_some() != enabled {
++        let relevant = match mode.into() {
++            TurnDetailMode::Full => None,
++            TurnDetailMode::Compact => Some(false),
++            TurnDetailMode::Relevant => Some(true),
++        };
++        if self.turn_details.as_ref().map(|details| details.relevant) != relevant {
+             self.selection = None;
+             self.select_mode = None;
+             self.copy_mode = None;
+@@ -363,7 +386,10 @@ impl TranscriptView {
+             self.live_key = None;
+             self.cache.clear();
+             self.release_live_reading();
+-            self.turn_details = enabled.then(TurnDetails::default);
++            self.turn_details = relevant.map(|relevant| TurnDetails {
++                relevant,
++                ..TurnDetails::default()
++            });
+         }
+         let snapshot = self
+             .selection
+diff --git a/codex-rs/tui/src/transcript_view_tests.rs b/codex-rs/tui/src/transcript_view_tests.rs
+index e4c6ce10324622bfa0185be22574a3faf6c89857..1f10578ca99c3e2930bba00c7fe98088c1f01dd6 100644
+--- a/codex-rs/tui/src/transcript_view_tests.rs
++++ b/codex-rs/tui/src/transcript_view_tests.rs
+@@ -1671,6 +1671,71 @@ fn late_tool_result_stays_independent_across_turns() {
+     );
+ }
+ 
++#[test]
++fn relevant_details_keep_failures_edits_approvals_and_last_result() {
++    use crate::history_cell;
++    use crate::local_settings::TurnDetailMode;
++    use codex_protocol::models::MessagePhase::FinalAnswer;
++
++    let command = |id: &str, code: i32, output: &str| {
++        let mut command = crate::exec_cell::new_active_exec_command(
++            id.into(),
++            vec!["echo".into(), id.into()],
++            Vec::new(),
++            codex_app_server_protocol::CommandExecutionSource::Agent,
++            /*interaction_input*/ None,
++            /*animations_enabled*/ false,
++        );
++        command.complete_call(
++            id,
++            crate::exec_cell::CommandOutput::new(code, output.into()),
++            std::time::Duration::ZERO,
++        );
++        Arc::new(command)
++    };
++    let cells = vec![
++        prompt("Repair"),
++        command("first", 0, "unimportant"),
++        command("check", 1, "diagnostic"),
++        Arc::new(history_cell::new_patch_apply_failure("missing hunk".into())),
++        Arc::new(history_cell::new_patch_event(
++            std::collections::HashMap::from([(
++                "new.txt".into(),
++                crate::diff_model::FileChange::Add {
++                    content: "changed".into(),
++                },
++            )]),
++            std::path::Path::new("."),
++        )),
++        Arc::from(history_cell::new_approval_decision_cell(
++            history_cell::ApprovalDecisionSubject::Command(vec!["verify".into()]),
++            history_cell::ReviewDecision::Approved,
++            history_cell::ApprovalDecisionActor::User,
++        )),
++        command("last", 0, "verified"),
++        assistant_message("Done.", Some(FinalAnswer)),
++        Arc::new(history_cell::FinalMessageSeparator::new(None, None)),
++    ];
++    let mut view = TranscriptView::default();
++    for (mode, earlier, highlight) in [
++        (TurnDetailMode::Compact, false, false),
++        (TurnDetailMode::Relevant, false, true),
++        (TurnDetailMode::Full, true, true),
++        (TurnDetailMode::Compact, false, false),
++    ] {
++        view.sync_turn_details(&cells, mode, None);
++        let screen = text(&render(&mut view, &cells, 80, 50));
++        assert!(
++            screen.contains("Done.") && screen.contains("approved"),
++            "{screen}"
++        );
++        assert_eq!(screen.contains("unimportant"), earlier, "{}", screen);
++        for needle in ["diagnostic", "missing hunk", "new.txt", "verified"] {
++            assert_eq!(screen.contains(needle), highlight, "{}: {}", needle, screen);
++        }
++    }
++}
++
+ #[test]
+ fn tool_groups_expand_independently_inside_a_completed_turn() {
+     use crate::exec_cell::CommandOutput;

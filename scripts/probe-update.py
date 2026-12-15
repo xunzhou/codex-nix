@@ -21,9 +21,16 @@ NATIVE_ASSET = re.compile(r'codex-(?:native-' + VERSION + r'-[a-f0-9]{64}-linux-
 ROOT = Path(__file__).resolve().parent.parent
 # Documentation, independent CI checks and the route decision do not enter the
 # published artifacts. Compare every other tracked path, including new files.
-NON_PACKAGING_FILES = ('README.md', '.github/workflows/check.yml',
+NON_PACKAGING_FILES = ('README.md', 'AGENTS.md', 'PATCHES.md', '.github/workflows/check.yml',
                        'scripts/probe-update.py', 'scripts/route-release.py',
+                       'scripts/maintain.py', 'tests/maintain.py',
                        'tests/update-probe.py', 'tests/route-release.py')
+# Rechecking a publication script on push can leave the existing Nix tag in
+# place. Scheduled recovery compares only Nix inputs and the native recipe
+# keys below, so CI-only changes do not keep triggering successful builds.
+NIX_INPUTS = ('flake.nix', 'flake.lock', 'package.nix', 'build.json', 'patches',
+              'scripts/cargo-dependency-seed.py', 'scripts/patch-coverage.py',
+              'tests/patch-coverage.json')
 
 
 def command(*args):
@@ -111,27 +118,27 @@ def public_latest():
     return release
 
 
-def same_release_inputs(tag, revision, base):
+def same_release_inputs(tag, revision, base, *, push):
     if not isinstance(revision, str) or not re.fullmatch('[0-9a-f]{40}', revision):
+        return False
+    if subprocess.run(['git', 'cat-file', '-e', revision + '^{commit}'],
+                      capture_output=True, timeout=10).returncode:
+        return False
+    paths = NIX_INPUTS
+    if push:
+        paths = ['.', *(':(top,exclude,literal)' + path for path in NON_PACKAGING_FILES)]
+    if command('git', 'diff', '--no-ext-diff', '--no-renames', '--ignore-submodules=none',
+               '--name-only', '-z', revision, base, '--', *paths):
         return False
     ref = 'refs/tags/' + tag
     # The probe checkout fetches main without tags. Resolve lightweight and
     # annotated tags against the origin, never a branch named by target_commitish.
     rows = command('git', 'ls-remote', 'origin', ref, ref + '^{}').splitlines()
     refs = {name: sha for sha, name in (line.split('\t') for line in rows)}
-    if refs.get(ref + '^{}', refs.get(ref)) != revision:
-        return False
-    if subprocess.run(['git', 'cat-file', '-e', revision + '^{commit}'],
-                      capture_output=True, timeout=10).returncode:
-        return False
-    exclusions = [':(top,exclude,literal)' + path for path in NON_PACKAGING_FILES]
-    changed = command('git', 'diff', '--no-ext-diff', '--no-renames', '--ignore-submodules=none',
-                      '--name-only', '-z', revision, base, '--', '.', *exclusions)
-    return not changed
+    return refs.get(ref + '^{}', refs.get(ref)) == revision
 
 
-def complete_push_release(version, base):
-    release = public_latest()
+def complete_release(release, version, base, *, push=False, checkout=ROOT):
     if not published(release):
         return False
     if not isinstance(release.get('published_at'), str):
@@ -141,13 +148,14 @@ def complete_push_release(version, base):
         raise ValueError('invalid public release timestamp')
     tag = release['tag_name']
     match = PUBLISHED.fullmatch(tag)
-    if not match or match[1] != version or not same_release_inputs(tag, release.get('target_commitish'), base):
+    if not match or match[1] != version or not same_release_inputs(
+            tag, release.get('target_commitish'), base, push=push):
         return False
     # Use the publisher's native key algorithm, including patch bytes, on both
     # architectures. A same-version tarball from another recipe does not count.
-    native = runpy.run_path(str(ROOT / 'scripts/install-source-codex.py'))
-    recipe = native['load_recipe'](ROOT / 'build.json', version)
-    patches = [ROOT / 'patches' / name for name in recipe['patches']]
+    native = runpy.run_path(str(checkout / 'scripts/install-source-codex.py'))
+    recipe = native['load_recipe'](checkout / 'build.json', version)
+    patches = [checkout / 'patches' / name for name in recipe['patches']]
     nix = 'codex-' + tag.removeprefix('bundle-')
     names = {nix + suffix for suffix in ('-x86_64-linux.nar.zst', '-manifest.json', '-SHA256SUMS')}
     for machine in ('x86_64', 'aarch64'):
@@ -247,11 +255,12 @@ def probe(event, version='', retry=False, claim=False):
     base = command('git', 'rev-parse', 'HEAD').strip()
     def decision(build, reason):
         return dict(build=build, version=version, base=base, reason=reason)
+    pinned = json.loads((ROOT / 'build.json').read_text())['default_version']
+    if not isinstance(pinned, str) or not re.fullmatch(VERSION, pinned):
+        raise ValueError('invalid manifest version')
     if event == 'push':
-        version = json.loads((ROOT / 'build.json').read_text())['default_version']
-        if not re.fullmatch(VERSION, version):
-            raise ValueError('invalid manifest version')
-        if complete_push_release(version, base):
+        version = pinned
+        if complete_release(public_latest(), version, base, push=True):
             return decision(False, 'published-inputs-unchanged')
         return decision(True, 'packaging-push')
     if version:
@@ -266,15 +275,30 @@ def probe(event, version='', retry=False, claim=False):
             raise ValueError('no published stable upstream release')
         numeric = lambda value: tuple(map(int, value.split('.')))
         version = max(versions, key=numeric)
-        pinned = json.loads((ROOT / 'build.json').read_text())['default_version']
-        if not isinstance(pinned, str) or not re.fullmatch(VERSION, pinned):
-            raise ValueError('invalid manifest version')
         if numeric(version) < numeric(pinned):
             return decision(False, 'older-than-pin')
-    downstream = releases(REPOSITORY)
-    if any(published(release) and (match := PUBLISHED.fullmatch(release.get('tag_name', '')))
-           and match[1] == version for release in downstream):
-        return decision(False, 'already-published')
+    # A push can fail after merging a new patch for an already published
+    # stable. Only the checked-in version has local inputs we can compare.
+    latest_checked = False
+    reason = 'new-stable'
+    for release in releases(REPOSITORY):
+        if not published(release):
+            continue
+        match = PUBLISHED.fullmatch(release.get('tag_name', ''))
+        if not match or match[1] != version:
+            continue
+        if version != pinned:
+            return decision(False, 'already-published')
+        if not latest_checked:
+            latest = api(f'repos/{REPOSITORY}/releases/latest')
+            if not published(latest) or not isinstance(latest.get('tag_name'), str):
+                raise ValueError('invalid Latest release')
+            if complete_release(latest, version, base):
+                return decision(False, 'already-published')
+            latest_checked = True
+        if complete_release(release, version, base):
+            raise LatestConflict(release['tag_name'], latest['tag_name'])
+        reason = 'unpublished-inputs'
     prefix, entries = attempts(version, base)
     if entries:
         run = previous_run(entries[-1], version, base)
@@ -293,7 +317,14 @@ def probe(event, version='', retry=False, claim=False):
     number = len(entries) + 1
     if claim and not push_claim(version, base, number, prefix + str(number)):
         return decision(False, 'already-claimed')
-    return decision(True, 'explicit-retry' if retry else 'new-stable' if not entries else 'bounded-recovery')
+    return decision(True, 'explicit-retry' if retry else 'bounded-recovery' if entries else reason)
+
+
+class LatestConflict(ValueError):
+    def __init__(self, matching, latest):
+        def label(tag):
+            return tag if isinstance(tag, str) and len(tag) <= 128 and PUBLISHED.fullmatch(tag) else 'unrecognized'
+        super().__init__(f'Latest needs reconciliation: matching={label(matching)} latest={label(latest)}. No build authorized.')
 
 
 def main():
@@ -310,6 +341,9 @@ def main():
         if args.output:
             with args.output.open('a') as output:
                 output.write(f'build={str(result["build"]).lower()}\nversion={result["version"]}\nbase={result["base"]}\n')
+    except LatestConflict as conflict:
+        print(conflict, file=sys.stderr)
+        return 1
     except (ValueError, OSError, subprocess.SubprocessError):
         print('release probe failed; no build authorized', file=sys.stderr)
         return 1

@@ -181,7 +181,11 @@
         "0.177.0/runtime-add-dir.patch",
         "0.177.0/toggle-turn-details.patch",
         "0.177.0/model-cycle.patch",
-        "0.177.0/permission-cycle.patch"
+        "0.177.0/permission-cycle.patch",
+        "0.177.0/draft-stash.patch",
+        "0.177.0/relevant-details.patch",
+        "0.177.0/model-options.patch",
+        "0.177.0/build-identity.patch"
       ],
       "cargo_hash": "sha256-VhI0Y14sF+WoMW8TF6tJe1/Km1qcJ0P582tU1Z3zsqs="
     }

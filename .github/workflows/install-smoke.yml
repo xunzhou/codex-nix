@@ -34,5 +34,5 @@ jobs:
           install_output=$(nix run .#install)
 
           grep -Fx -- "output: $expected_output" <<<"$install_output"
-          [[ $("$expected_output/bin/codex" --version) == "codex-cli $expected_version" ]]
+          [[ $("$expected_output/bin/codex" -V) == "codex-cli $expected_version" ]]
           "$expected_output/bin/codex-code-mode-host" --help >/dev/null
