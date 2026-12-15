@@ -296,10 +296,10 @@ index 81203b73e61601501882616b53a2d776fb8553d3..045b40b2a99110c914a76232398eb362
              .try_list_models()
              .ok()
 diff --git a/codex-rs/tui/src/chatwidget/tests/session_model_selection_tests.rs b/codex-rs/tui/src/chatwidget/tests/session_model_selection_tests.rs
-index cbc550af36c7c9caa3242ca5d03035a05ff51cf8..e642d4ce8b0698c7da176e452d4d54c8005013f1 100644
+index cbc550af36c7c9caa3242ca5d03035a05ff51cf8..fdecb40e657ef826416fa1351aa17ef0be43c3f7 100644
 --- a/codex-rs/tui/src/chatwidget/tests/session_model_selection_tests.rs
 +++ b/codex-rs/tui/src/chatwidget/tests/session_model_selection_tests.rs
-@@ -279,3 +279,91 @@ async fn provider_switch_blocks_cached_choices_in_old_and_new_chats() {
+@@ -279,3 +279,119 @@ async fn provider_switch_blocks_cached_choices_in_old_and_new_chats() {
          );
      }
  }
@@ -390,4 +390,32 @@ index cbc550af36c7c9caa3242ca5d03035a05ff51cf8..e642d4ce8b0698c7da176e452d4d54c8
 +    assert!(chat.next_prompt_model.is_some());
 +    chat.handle_model_command_args("once cancel");
 +    assert!(chat.next_prompt_model.is_none());
++}
++
++#[tokio::test]
++async fn model_cycle_wraps_and_skips_hidden_choices() {
++    use crossterm::event::KeyModifiers;
++
++    let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
++    chat.thread_id = Some(ThreadId::new());
++    let mut first = get_available_model(&chat, "gpt-5.5");
++    first.show_in_picker = true;
++    let mut hidden = first.clone();
++    hidden.model = "hidden".into();
++    hidden.show_in_picker = false;
++    let mut second = first.clone();
++    second.model = "second".into();
++    let mut third = first.clone();
++    third.model = "third".into();
++    set_test_model_catalog(&mut chat, vec![first, hidden, second, third]);
++    for (modifiers, expected) in [
++        (KeyModifiers::ALT, "second"),
++        (KeyModifiers::ALT | KeyModifiers::SHIFT, "third"),
++    ] {
++        while events.try_recv().is_ok() {}
++        chat.handle_key_event(KeyEvent::new(KeyCode::Char('m'), modifiers));
++        assert_matches!(events.try_recv(), Ok(AppEvent::SelectSessionModel {
++            model, ..
++        }) if model == expected);
++    }
 +}

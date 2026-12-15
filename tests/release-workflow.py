@@ -40,6 +40,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('ref: ${{ needs.probe.outputs.base }}', JOBS['prepare'])
         self.assertLess(JOBS['prepare'].index('Verify the non-push base is still current'), JOBS['prepare'].index('Install Nix'))
 
+    def test_history_access_is_scoped_to_the_route_step(self):
+        self.assertIn('      - tests/patch-coverage.json', WORKFLOW)
+        self.assertEqual(WORKFLOW.count('ROUTE_HISTORY_TOKEN:'), 1)
+        self.assertIn('ROUTE_HISTORY_TOKEN: ${{ github.token }}', JOBS['route'])
+        self.assertIn('actions: read', JOBS['route'])
+        self.assertNotIn('write', JOBS['route'])
+
     def test_compiled_dependency_caches_precede_every_full_build(self):
         update = BUILD_ACTION
         self.assertIn('uses: ./.github/actions/build-release', JOBS['nix'])

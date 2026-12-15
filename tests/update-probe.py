@@ -452,16 +452,64 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
         self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 1)
         self.assertEqual(len(self.git('ls-remote', '--refs', 'origin').splitlines()), 1)
 
-    def test_same_published_version_has_only_two_gets_and_false_job_output(self):
+    def published_pin(self):
+        self.push_fixture()
         self.fixtures['repos/openai/codex/releases?per_page=100'] = [release('rust-v0.172.0')]
-        self.fixtures['repos/xunzhou/codex-nix/releases?per_page=100&page=1'] = [
-            release('bundle-codex-v0.172.0-' + 'a' * 16 + '-' + 'b' * 16)]
+        self.fixtures['repos/openai/codex/releases/tags/rust-v0.172.0'] = release('rust-v0.172.0')
+        self.fixtures['repos/xunzhou/codex-nix/releases?per_page=100&page=1'] = [self.complete]
         self.save()
+
+    def test_scheduled_patch_repair_uses_existing_bounded_attempts(self):
+        self.published_pin()
+        self.commit_push_change('patches/test.patch')
+        self.git('push', 'origin', 'HEAD:refs/heads/main')
+        result = self.run_probe('--event', 'schedule', '--claim')
+        self.assertEqual(result['reason'], 'unpublished-inputs')
+        self.assertEqual(result['version'], '0.172.0')
+        self.assertTrue(result['build'])
+        self.assertEqual(self.run_probe('--event', 'schedule', '--claim')['reason'], 'attempt-still-active')
+        self.run_status('completed', 'failure', minutes=1)
+        self.assertEqual(self.run_probe('--event', 'schedule')['reason'], 'recovery-cooldown')
+        self.run_status('completed', 'failure')
+        self.env['GITHUB_RUN_ID'] = '102'
+        self.assertEqual(self.run_probe('--event', 'schedule', '--claim')['reason'], 'bounded-recovery')
+        self.run_status('completed', 'failure', run=102)
+        self.assertEqual(self.run_probe('--event', 'schedule')['reason'], 'automatic-attempts-exhausted')
+        self.assertTrue(self.run_probe('--event', 'workflow_dispatch', '--version', '0.172.0',
+                                       '--retry')['build'])
+
+    def test_same_version_compares_nix_and_native_inputs(self):
+        self.published_pin()
+        for path in ('flake.lock', 'package.nix', 'scripts/cargo-dependency-seed.py',
+                     'tests/patch-coverage.json', 'scripts/install-source-codex.py'):
+            with self.subTest(path=path):
+                self.commit_push_change(path)
+                self.assertEqual(self.run_probe('--event', 'schedule')['reason'], 'unpublished-inputs')
+                self.git('revert', '--no-edit', 'HEAD')
+                self.assertFalse(self.run_probe('--event', 'schedule')['build'])
+
+    def test_same_version_incomplete_assets_or_mismatched_tag_do_not_suppress_recovery(self):
+        self.published_pin()
+        key = 'repos/xunzhou/codex-nix/releases?per_page=100&page=1'
+        for incomplete in (dict(self.complete, assets=self.complete['assets'][:-1]),
+                           dict(self.complete, target_commitish='1' * 40)):
+            self.fixtures[key] = [incomplete]
+            self.save()
+            self.assertTrue(self.run_probe('--event', 'schedule')['build'])
+            self.fixtures[key].append(self.complete)
+            self.save()
+            self.assertFalse(self.run_probe('--event', 'schedule')['build'])
+
+    def test_same_published_version_has_only_two_gets_and_false_job_output(self):
+        self.published_pin()
+        self.commit_push_change('README.md', 'AGENTS.md', 'PATCHES.md', 'scripts/publish-release.py',
+                                'tests/update-probe.py', '.github/workflows/update.yml')
         output = self.root / 'noop-output'
         self.assertFalse(self.run_probe('--event', 'schedule', '--claim', '--output', str(output))['build'])
         self.assertIn('build=false\n', output.read_text())
         self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 2)
-        self.assertEqual(len(self.git('ls-remote', '--refs', 'origin').splitlines()), 1)
+        self.assertFalse(Path(self.env['PUSH_GETS']).exists())
+        self.assertNotIn('-attempt-', self.git('ls-remote', '--refs', 'origin'))
 
     def test_large_timeout_uses_small_page_without_retrying_large_request(self):
         import importlib.util

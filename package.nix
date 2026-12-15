@@ -28,7 +28,7 @@ let
   testPackages = [ "-p" "codex-core" "-p" "codex-tui" "-p" "codex-config" "--lib" ];
   testFlags = testPackages ++ [ "-E"
     # stdenv splits string flags on whitespace. Keep the filter in one token.
-    "(package(codex-tui)&(test(/(^|::|_)esc/)|test(palette_refresh)|test(hook_status_reflows)|test(running_hooks_fit)|test(compaction_status)|test(usage_notice)|test(stash_restores)|test(previous_model_replays)|test(one_turn_selection)|test(once_rejects)|test(relevant_details_keep)|test(browsing_requires_fresh_escape)))|test(add_dir_)|test(external_editor_reference)"
+    "(package(codex-tui)&(test(/(^|::|_)esc/)|test(palette_refresh)|test(hook_status_reflows)|test(running_hooks_fit)|test(compaction_status)|test(usage_notice)|test(model_cycle_wraps)|test(permission_shortcuts_)|test(stash_restores)|test(previous_model_replays)|test(one_turn_selection)|test(once_rejects)|test(relevant_details_keep)|test(browsing_requires_fresh_escape)))|test(add_dir_)|test(external_editor_reference)"
   ];
 
   # Keep the same source directory, vendoring, linker, Cargo settings and native
@@ -129,6 +129,23 @@ let
       set -o pipefail
       mkdir -p target
       ${zstd} -dc ${releaseDeps}/target.tar.zst | tar -xf - -C target
+    '';
+    # Check the effective selection on the very same binaries that just passed.
+    # Keep this out of dependencySeed, which only builds unpatched stubs.
+    postCheck = lib.optionalString (version == manifest.default_version) ''
+      (
+        set -o pipefail
+        cd codex-rs
+        read -ra selection <<< "$cargoTestFlags"
+        cargo nextest list --message-format json --target ${target} --offline \
+          --cargo-profile "$cargoCheckType" "''${selection[@]}" -- \
+          | ${python} ${./scripts/patch-coverage.py} ${./tests/patch-coverage.json} \
+              ${lib.escapeShellArgs recipe.patches}
+      )
+    '';
+    postInstall = lib.optionalString (builtins.elem "build-identity.patch" (map builtins.baseNameOf recipe.patches)) ''
+      test "$("$out/bin/codex" -V)" = "codex-cli ${version}"
+      test "$("$out/bin/codex" --version)" = "codex-cli ${version} (codex-nix)"
     '';
     preCheck = testPreCheck + lib.optionalString useDependencyCache ''
       # Keep only the finished binaries when switching to the separate test profile.
