@@ -51,7 +51,7 @@ runs:
       run: |
         set -euo pipefail
         nix --extra-system-features codex-artifact-publisher build -L .#codex
-        test "$(./result/bin/codex --version)" = "codex-cli $VERSION"
+        test "$(./result/bin/codex -V)" = "codex-cli $VERSION"
         grep -aFqm1 'terminal palette refresh did not return default colors' ./result/bin/codex
         ./result/bin/codex-code-mode-host --help >/dev/null
         python3 scripts/export-native.py --package result --output-dir "$RUNNER_TEMP/native-assets" --version "$VERSION"

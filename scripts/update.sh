@@ -164,7 +164,7 @@ if [[ "${CODEX_UPDATE_PREPARE_ONLY:-0}" == 1 ]]; then
 fi
 nix --extra-system-features codex-artifact-publisher build -L .#codex ||
   fail 'Codex build failed'
-test "$(./result/bin/codex --version)" = "codex-cli $version" ||
+test "$(./result/bin/codex -V)" = "codex-cli $version" ||
   fail 'built Codex version does not match the selected release'
 ./result/bin/codex-code-mode-host --help >/dev/null ||
   fail 'codex-code-mode-host smoke test failed'

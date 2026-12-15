@@ -194,7 +194,7 @@ def valid_bundle(directory, version, markers, binaries):
         # grep streams the large executable instead of loading it into Python.
         for marker in markers:
             run("grep", "-aFq", "--", marker, str(cli))
-        return subprocess.check_output([str(cli), "--version"], text=True).strip() == f"codex-cli {version}"
+        return subprocess.check_output([str(cli), "-V"], text=True).strip() == f"codex-cli {version}"
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 

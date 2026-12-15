@@ -28,7 +28,7 @@ let
   testPackages = [ "-p" "codex-core" "-p" "codex-tui" "-p" "codex-config" "--lib" ];
   testFlags = testPackages ++ [ "-E"
     # stdenv splits string flags on whitespace. Keep the filter in one token.
-    "(package(codex-tui)&(test(/(^|::|_)esc/)|test(palette_refresh)|test(hook_status_reflows)|test(running_hooks_fit)|test(compaction_status)|test(usage_notice)))|test(add_dir_)|test(external_editor_reference)"
+    "(package(codex-tui)&(test(/(^|::|_)esc/)|test(palette_refresh)|test(hook_status_reflows)|test(running_hooks_fit)|test(compaction_status)|test(usage_notice)|test(stash_restores)|test(previous_model_replays)|test(one_turn_selection)|test(once_rejects)|test(relevant_details_keep)|test(browsing_requires_fresh_escape)))|test(add_dir_)|test(external_editor_reference)"
   ];
 
   # Keep the same source directory, vendoring, linker, Cargo settings and native

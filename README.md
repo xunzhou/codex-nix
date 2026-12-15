@@ -134,3 +134,57 @@ previous_permission_mode = "alt-shift-p"
 ```
 
 </details>
+
+<details>
+<summary>F5 — stash a prompt or restore the last draft</summary>
+
+Press **F5** with a draft to set it aside. Ask a side question, then press
+**F5** in the empty composer to bring the draft back. The composer keeps up
+to five drafts in memory, newest first, including the cursor, pasted content,
+images and mentions. If all five slots are full, the current draft stays in
+the composer. Save anything you need before leaving the conversation.
+
+</details>
+
+<details>
+<summary>F6 — cycle transcript detail</summary>
+
+In the owned transcript, press **F6** to cycle through three views.
+
+- **Compact** folds routine turn details.
+- **Relevant** keeps failures, approvals, file changes and the last successful
+  non-exploration command with output visible in completed turns.
+- **Full** expands turn details.
+
+The initial view follows your collapse setting. F6 changes the current view
+without editing your configuration.
+
+</details>
+
+<details>
+<summary>/model — switch back or choose a model for one prompt</summary>
+
+Use `/model previous` to swap the current and previous model and reasoning
+effort. Repeat the command to switch back.
+
+- `/model once --reasoning=high` changes effort for your next regular prompt.
+- `/model once <model> --reasoning=high` also changes the model. Omit
+  `--reasoning` to use that model's default.
+- `/model once cancel` clears a pending choice.
+
+One-turn choices work with regular client-managed models. They exclude cloud
+threads, specialty models and speed overrides. Steering a running turn does
+not consume the choice.
+
+</details>
+
+<details>
+<summary>Check the running build</summary>
+
+`codex --version` includes `(codex-nix)`. Use `codex -V` for the original
+machine-readable output. Inside a session, `/status` shows the local CLI
+version. On Linux it also flags a replaced executable when the launch path
+points to a different file. This local check cannot detect every launcher
+or Nix profile change.
+
+</details>

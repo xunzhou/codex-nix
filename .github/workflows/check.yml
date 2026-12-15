@@ -37,6 +37,7 @@ jobs:
           python3 tests/release.py
           python3 tests/export-native.py
           python3 tests/release-workflow.py
+          python3 tests/pr-release.py
           python3 tests/update-probe.py
           python3 tests/route-release.py
           python3 tests/rebase-patches.py
@@ -68,10 +69,29 @@ jobs:
             max-jobs = 1
             system-features = benchmark big-parallel kvm nixos-test codex-artifact-publisher
 
-      - &pr-disk
-        name: Reclaim disk space for Codex build
+      - name: Check for a patch-level update with unchanged build inputs
+        id: plan
+        if: github.repository == 'xunzhou/codex-nix' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/pr-release.py "$BASE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release derivation and native source pin before the main build
+        if: steps.plan.outputs.defer == 'true'
         shell: bash
         run: |
+          set -euo pipefail
+          nix eval --raw .#codex.drvPath
+          url=$(jq -r '.releases[.default_version].source.url' build.json)
+          hash=$(jq -r '.releases[.default_version].source.sha256' build.json)
+          curl -fsSL --retry 3 "$url" -o "$RUNNER_TEMP/upstream.tar.gz"
+          echo "$hash  $RUNNER_TEMP/upstream.tar.gz" | sha256sum -c -
+          echo 'Patch-level update. PR tests run here. Release compilation and portability checks run on main before publication.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Reclaim disk space for Codex build
+        if: steps.plan.outputs.defer != 'true'
+        shell: bash
+        run: &pr-disk |
           set -euo pipefail
           sudo env \
             GITHUB_ACTIONS="$GITHUB_ACTIONS" \
@@ -79,23 +99,28 @@ jobs:
             bash scripts/reclaim-runner-disk.sh
 
       - name: Install runtime isolation tool
+        if: steps.plan.outputs.defer != 'true'
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
 
-      - &pr-swap
-        name: Add memory headroom for optimized Rust tests
+      - name: Add memory headroom for optimized Rust tests
+        if: steps.plan.outputs.defer != 'true'
         run: bash scripts/setup-build-swap.sh
 
       - name: Cache release dependencies
+        if: steps.plan.outputs.defer != 'true'
         uses: ./.github/actions/cargo-dependency-cache
         with:
           attribute: releaseDeps
 
       - name: Build and smoke-test release binaries
+        if: steps.plan.outputs.defer != 'true'
         shell: bash
         run: |
           set -euo pipefail
           nix --extra-system-features codex-artifact-publisher build -L .#codex.prBinaries
-          ./result/bin/codex --version
+          version=$(jq -r .default_version build.json)
+          test "$(./result/bin/codex -V)" = "codex-cli $version"
+          test "$(./result/bin/codex --version)" = "codex-cli $version (codex-nix)"
           ./result/bin/codex-code-mode-host --help >/dev/null
           python3 scripts/export-native.py --package result --output-dir "$RUNNER_TEMP/native-assets"
           sudo bash tests/static-portability.sh result "$RUNNER_TEMP"/native-assets/codex-native-*.tar.gz
@@ -110,9 +135,12 @@ jobs:
 
       - *pr-nix
 
-      - *pr-disk
+      - name: Reclaim disk space for Codex build
+        shell: bash
+        run: *pr-disk
 
-      - *pr-swap
+      - name: Add memory headroom for optimized Rust tests
+        run: bash scripts/setup-build-swap.sh
 
       - name: Validate rendered nextest flags
         run: nix shell --inputs-from . nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc nixpkgs#cargo-nextest --command python3 tests/nextest-flags.py
