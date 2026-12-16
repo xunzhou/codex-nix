@@ -1016,10 +1016,10 @@ index d37d71d0d6fc8904c766232caa6b0a94ec38d843..f070abd8bcfc5a8aa38473ec5e190bf5
                  thread_id,
                  requested_cwd,
 diff --git a/codex-rs/tui/src/app/tests/turn_submission.rs b/codex-rs/tui/src/app/tests/turn_submission.rs
-index e0504f78d334b5fd0db036a3e35efd00c7be09be..6f6d55ef4ed995be3953c17443cebbcdc63b854a 100644
+index e0504f78d334b5fd0db036a3e35efd00c7be09be..afd948a496076fe7edb72dafac2b0662b75c35c1 100644
 --- a/codex-rs/tui/src/app/tests/turn_submission.rs
 +++ b/codex-rs/tui/src/app/tests/turn_submission.rs
-@@ -633,3 +633,102 @@ async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<
+@@ -633,3 +633,103 @@ async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<
      }
      Ok(())
  }
@@ -1041,6 +1041,7 @@ index e0504f78d334b5fd0db036a3e35efd00c7be09be..6f6d55ef4ed995be3953c17443cebbcd
 +        .permissions
 +        .set_permission_profile(PermissionProfile::workspace_write())?;
 +    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
++    app.bind_test_backend(server.backend_id());
 +    let started = server.start_thread(&app.config).await?;
 +    let thread_id = started.session.thread_id;
 +    app.enqueue_primary_thread_session(started.session, started.turns)
