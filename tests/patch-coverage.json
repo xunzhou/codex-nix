@@ -30,7 +30,8 @@
     "codex-tui::permission_shortcuts_respect_managed_mode_requirements"
   ],
   "draft-stash.patch": [
-    "codex-tui::stash_restores_rich_drafts_in_reverse_order_and_never_evicts"
+    "codex-tui::stash_restores_rich_drafts_in_reverse_order_and_never_evicts",
+    "codex-tui::stash_restores_draft_through_f5_and_ignores_modal_and_repeat"
   ],
   "relevant-details.patch": [
     "codex-tui::relevant_details_keep_failures_edits_approvals_and_last_result"

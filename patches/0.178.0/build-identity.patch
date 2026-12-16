@@ -1,0 +1,64 @@
+diff --git a/codex-rs/cli/src/main.rs b/codex-rs/cli/src/main.rs
+index a95ea5d1f7060607158f74632f3762e5c7cdb3df..d5badab99d4763cb6dfdb3aee5af6002d627aec6 100644
+--- a/codex-rs/cli/src/main.rs
++++ b/codex-rs/cli/src/main.rs
+@@ -114,6 +114,7 @@ use codex_protocol::user_input::UserInput;
+ #[clap(
+     author,
+     version,
++    long_version = concat!(env!("CARGO_PKG_VERSION"), " (codex-nix)"),
+     // If a sub‑command is given, ignore requirements of the default args.
+     subcommand_negates_reqs = true,
+     // The executable is sometimes invoked via a platform‑specific name like
+diff --git a/codex-rs/tui/src/chatwidget/slash_dispatch.rs b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+index b319d21eb981596ba257f5484b922b2e1baefe5b..707f126d165f60aa1e7b936242dcbfbdfa77924d 100644
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -651,6 +651,7 @@ impl ChatWidget {
+             )),
+             SlashCommand::Warnings => self.app_event_tx.send(AppEvent::OpenWarnings),
+             SlashCommand::Status => {
++                self.add_info_message(crate::version::local_build_status(), None);
+                 let quota_request = self.rate_limit_source().map(|_| uuid::Uuid::new_v4());
+                 self.show_status(quota_request);
+                 if let Some(request_id) = quota_request {
+diff --git a/codex-rs/tui/src/version.rs b/codex-rs/tui/src/version.rs
+index 8c8d108dc61314c01eeb31a987f48cf508f6fa9d..a7bff15e329c7035e5e38dad0f5e3a7487e5fc8d 100644
+--- a/codex-rs/tui/src/version.rs
++++ b/codex-rs/tui/src/version.rs
+@@ -1,2 +1,35 @@
+ /// The current Codex CLI version as embedded at compile time.
+ pub const CODEX_CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
++
++/// Compare file identities without running a replacement binary or querying the network.
++pub(crate) fn local_build_status() -> String {
++    let label = format!("Local CLI {CODEX_CLI_VERSION} (codex-nix)");
++    #[cfg(target_os = "linux")]
++    {
++        use std::os::unix::fs::MetadataExt;
++        use std::path::PathBuf;
++
++        let launch = std::env::args_os().next().map(PathBuf::from);
++        let path = launch
++            .filter(|path| path.is_absolute())
++            .or_else(|| std::env::current_exe().ok());
++        if let Some(path) = path
++            && let Ok(running) = std::fs::metadata("/proc/self/exe")
++        {
++            match std::fs::metadata(path) {
++                Ok(file) if (file.dev(), file.ino()) != (running.dev(), running.ino()) => {
++                    return format!(
++                        "{label} · executable replaced, restart to use the installed build"
++                    );
++                }
++                Err(_) if running.nlink() == 0 => {
++                    return format!(
++                        "{label} · running executable removed, check installation before restarting"
++                    );
++                }
++                _ => {}
++            }
++        }
++    }
++    label
++}
