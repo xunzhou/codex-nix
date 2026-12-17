@@ -1,0 +1,137 @@
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer.rs b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+index be20084320eb2d91d33708c977768fd0f68f22a4..c3caa309999c8824008bf36043776928d8266d14 100644
+--- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+@@ -673,6 +673,7 @@ impl ChatComposerConfig {
+ pub(crate) struct ChatComposer {
+     enhanced_keys_supported: bool,
+     draft: DraftState,
++    stashed_drafts: Vec<ComposerDraft>,
+     // Session switches rebuild the composer on the production stack.
+     popups: Box<PopupState>,
+     pub(super) picker_usage: PickerUsage,
+@@ -792,6 +793,7 @@ impl ChatComposer {
+         let mut this = Self {
+             enhanced_keys_supported,
+             draft: DraftState::new(default_keymap.clone()),
++            stashed_drafts: Vec::new(),
+             popups: Box::default(),
+             picker_usage: PickerUsage::default(),
+             app_event_tx,
+@@ -1710,6 +1712,27 @@ impl ChatComposer {
+             .set_cursor(visible_cursor.min(self.draft.textarea.text().len()));
+     }
+ 
++    pub(super) fn toggle_stash(&mut self) -> String {
++        self.flush_pending_input();
++        let action = if self.is_empty() {
++            let Some(draft) = self.stashed_drafts.pop() else {
++                return "No stashed drafts".into();
++            };
++            self.restore_draft(draft);
++            "Draft restored"
++        } else {
++            if self.stashed_drafts.len() >= 5 {
++                return "Stash full · draft unchanged".into();
++            }
++            self.stashed_drafts.push(self.snapshot_draft());
++            self.set_text_content(String::new(), Vec::new(), Vec::new());
++            self.attachments.clear_remote_image_urls();
++            "Draft stashed"
++        };
++        self.history.reset_navigation();
++        format!("{action} · {} saved", self.stashed_drafts.len())
++    }
++
+     pub(super) fn snapshot_draft(&self) -> ComposerDraft {
+         let (mention_bindings, mention_ranges) = self.snapshot_mention_bindings_with_ranges();
+         ComposerDraft {
+@@ -6358,6 +6381,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn stash_restores_rich_drafts_in_reverse_order_and_never_evicts() {
++        let (tx, _rx) = unbounded_channel::<AppEvent>();
++        let mut composer =
++            ChatComposer::new(true, AppEventSender::new(tx), false, String::new(), false);
++        composer.handle_paste("x".repeat(LARGE_PASTE_CHAR_THRESHOLD + 5));
++        composer.set_remote_image_urls(vec!["https://example.org/image".into()]);
++        composer.set_current_cursor(0);
++        let original = composer.snapshot_draft();
++        composer.toggle_stash();
++        assert!(composer.is_empty());
++        for i in 1..=5 {
++            composer.set_text_content(i.to_string(), vec![], vec![]);
++            composer.toggle_stash();
++        }
++        assert_eq!(composer.current_text(), "5");
++        for i in (1..=4).rev() {
++            composer.set_text_content(String::new(), vec![], vec![]);
++            composer.toggle_stash();
++            assert_eq!(composer.current_text(), i.to_string());
++        }
++        composer.set_text_content(String::new(), vec![], vec![]);
++        composer.toggle_stash();
++        assert_eq!(composer.snapshot_draft(), original);
++    }
++
+     #[test]
+     fn clear_for_ctrl_c_preserves_pending_paste_history_entry() {
+         use crossterm::event::KeyCode;
+diff --git a/codex-rs/tui/src/bottom_pane/mod.rs b/codex-rs/tui/src/bottom_pane/mod.rs
+index ea5589a63fe16378d25209f03e6cd384d206e81c..f2dd989ea52c7ec0af0cfc557b32f3c4129b6303 100644
+--- a/codex-rs/tui/src/bottom_pane/mod.rs
++++ b/codex-rs/tui/src/bottom_pane/mod.rs
+@@ -1151,6 +1151,17 @@ impl BottomPane {
+                 self.request_redraw();
+                 return InputResult::None;
+             }
++            if key_event.code == KeyCode::F(5)
++                && key_event.modifiers.is_empty()
++                && key_event.kind == KeyEventKind::Press
++                && self.no_modal_or_popup_active()
++                && self.composer_input_enabled()
++            {
++                let message = self.composer.toggle_stash();
++                self.show_footer_flash(message.into(), Duration::from_secs(2));
++                self.request_redraw();
++                return InputResult::None;
++            }
+             let (input_result, needs_redraw) = self.composer.handle_key_event(key_event);
+             if needs_redraw {
+                 self.request_redraw();
+@@ -2077,7 +2088,6 @@ impl BottomPane {
+         false
+     }
+ 
+-
+     pub(crate) fn should_interrupt_running_task(&self, key_event: KeyEvent) -> bool {
+         self.keymap.chat.interrupt_turn.is_pressed(key_event)
+             && !(self.shortcut_overlay_visible()
+@@ -3360,6 +3370,25 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn stash_restores_draft_through_f5_and_ignores_modal_and_repeat() {
++        let (tx, _rx) = unbounded_channel::<AppEvent>();
++        let mut pane = test_pane(AppEventSender::new(tx));
++        pane.composer.set_text_content("draft".into(), vec![], vec![]);
++        pane.composer.set_current_cursor(2);
++        let original = pane.composer.snapshot_draft();
++        let key = KeyEvent::from(KeyCode::F(5));
++        pane.handle_key_event(KeyEvent { kind: KeyEventKind::Repeat, ..key });
++        assert_eq!(pane.composer.snapshot_draft(), original);
++        pane.handle_key_event(key);
++        assert!(pane.composer.is_empty());
++        pane.handle_key_event(key);
++        assert_eq!(pane.composer.snapshot_draft(), original);
++        pane.push_view(Box::new(DismissibleView::default()));
++        pane.handle_key_event(key);
++        assert_eq!(pane.composer.snapshot_draft(), original);
++    }
++
+     #[test]
+     fn view_transition_key_guard_survives_an_intervening_modal() {
+         let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
