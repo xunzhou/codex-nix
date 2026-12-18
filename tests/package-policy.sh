@@ -100,8 +100,11 @@ done
 
 patched_palette="$patch_test_root/codex-rs/tui/src/terminal_palette.rs"
 patched_events="$patch_test_root/codex-rs/tui/src/tui/event_stream.rs"
-grep -Fq 'static TEST_DEFAULT_COLORS:' "$patched_palette" ||
+grep -Fq 'static TEST_PALETTE:' "$patched_palette" ||
   fail 'live palette patch discarded the upstream test palette override'
+grep -Fq 'TEST_PALETTE.replace(Some((colors, level)))' "$patched_palette" &&
+  grep -Fq 'TEST_PALETTE.set(self.0)' "$patched_palette" ||
+  fail 'live palette patch discarded scoped palette restoration'
 grep -Fq 'fn with_test_default_colors<T>(' "$patched_palette" ||
   fail 'live palette patch discarded the upstream scoped test helper'
 grep -Fq 'fn refresh_default_colors_from_terminal(' "$patched_palette" &&

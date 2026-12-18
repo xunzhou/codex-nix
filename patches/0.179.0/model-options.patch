@@ -1,0 +1,476 @@
+diff --git a/codex-rs/tui/src/app/model_defaults.rs b/codex-rs/tui/src/app/model_defaults.rs
+index ba97a132f67adca9767af8cc1c4a682ed3d55617..a1e8f697cb21cbc0eb49578d5cea82d219600721 100644
+--- a/codex-rs/tui/src/app/model_defaults.rs
++++ b/codex-rs/tui/src/app/model_defaults.rs
+@@ -44,6 +44,7 @@ impl App {
+         }
+         let model_changed = self.chat_widget.current_model() != model
+             || self.chat_widget.current_collaboration_mode().model() != model;
++        self.chat_widget.cancel_one_turn_restore();
+         if model_changed {
+             self.chat_widget.set_model(&model);
+             self.sync_active_thread_model_setting(app_server, model.clone(), /*effort*/ None)
+@@ -330,8 +331,11 @@ impl App {
+         let clear_plan_ultra = self.chat_widget.config_ref().plan_mode_reasoning_effort
+             == Some(ReasoningEffort::Ultra)
+             && self.config.plan_mode_reasoning_effort != Some(ReasoningEffort::Ultra);
++        self.chat_widget.cancel_one_turn_restore();
+         if model_changed {
+             self.chat_widget.set_model(&model);
++        } else if self.chat_widget.current_reasoning_effort() != effort {
++            self.chat_widget.remember_model_selection();
+         }
+         if !in_plan_mode
+             || (self.chat_widget.current_collaboration_mode().model() == model
+diff --git a/codex-rs/tui/src/chatwidget.rs b/codex-rs/tui/src/chatwidget.rs
+index d3339953db6df981c6d1e5a5ddeed1d7945ac9c5..fbfac0109d30d4f6994a9ef53bc13acd8ebad492 100644
+--- a/codex-rs/tui/src/chatwidget.rs
++++ b/codex-rs/tui/src/chatwidget.rs
+@@ -588,6 +588,9 @@ pub(crate) struct ChatWidget {
+     has_codex_backend_auth: bool,
+     model_catalog: Arc<ModelCatalog>,
+     model_popup_request_id: Option<uuid::Uuid>,
++    previous_selection: Option<(String, Option<ReasoningEffortConfig>)>,
++    next_prompt_model: Option<(String, ReasoningEffortConfig)>,
++    model_restore: Option<model_command::ModelRestore>,
+     /// The inherited or invalidated catalog needs a forwarding check before starting a turn.
+     pub(crate) daybreak_refresh_pending: bool,
+     /// Cloud settings accepted for future turns. Serving model metadata comes from the session.
+diff --git a/codex-rs/tui/src/chatwidget/constructor.rs b/codex-rs/tui/src/chatwidget/constructor.rs
+index 12d97e9943c1387efafeed5cb6479fd7556cab73..07758e91103f4f8897eedaa66218b63d1946f4e4 100644
+--- a/codex-rs/tui/src/chatwidget/constructor.rs
++++ b/codex-rs/tui/src/chatwidget/constructor.rs
+@@ -201,6 +201,9 @@ impl ChatWidget {
+             has_codex_backend_auth,
+             model_catalog,
+             model_popup_request_id: None,
++            previous_selection: None,
++            next_prompt_model: None,
++            model_restore: None,
+             daybreak_refresh_pending: false,
+             cloud_picker_selection: None,
+             pending_cloud_turn_settings: None,
+diff --git a/codex-rs/tui/src/chatwidget/input_receipts.rs b/codex-rs/tui/src/chatwidget/input_receipts.rs
+index f6d9fc55935b1dbf0c4a8a7981222d1df88440fc..5dd73e28fb7c6942849bc246dae3b2c48b72b27d 100644
+--- a/codex-rs/tui/src/chatwidget/input_receipts.rs
++++ b/codex-rs/tui/src/chatwidget/input_receipts.rs
+@@ -41,6 +41,24 @@ impl ChatWidget {
+             self.turn_lifecycle.admitted_turn_id = Some(turn_id.clone());
+             self.update_task_running_state();
+         }
++        if let Some(saved) = self
++            .model_restore
++            .as_mut()
++            .filter(|s| s.client_id == client_id)
++        {
++            if let UserMessageAdmission::StartResponse(id) | UserMessageAdmission::Started(id) = &receipt {
++                saved.turn_id = Some(id.clone());
++            } else {
++                let temporary = saved.temporary.clone();
++                self.model_restore = None;
++                if matches!(receipt, UserMessageAdmission::Steered(_) | UserMessageAdmission::Queued(_))
++                    && self.next_prompt_model.is_none()
++                {
++                    self.next_prompt_model = Some(temporary);
++                    self.sync_image_paste_enabled();
++                }
++            }
++        }
+         match receipt {
+             UserMessageAdmission::StartResponse(turn_id) => {
+                 self.record_safety_buffering_turn(turn_id, turn)
+diff --git a/codex-rs/tui/src/chatwidget/input_submission.rs b/codex-rs/tui/src/chatwidget/input_submission.rs
+index 8c9efbd51cde6fa54b570b2ecbd22126866625d6..17fb335c64765e16a8cda40a61f7093fcc4a0116 100644
+--- a/codex-rs/tui/src/chatwidget/input_submission.rs
++++ b/codex-rs/tui/src/chatwidget/input_submission.rs
+@@ -264,8 +264,19 @@ impl ChatWidget {
+             self.restore_user_message_to_composer(restore_prompt(user_message));
+             return (false, None);
+         }
++        let temporary = self.next_prompt_model.clone().filter(|_| {
++            self.thread_params_mode != crate::ThreadParamsMode::Cloud
++                && !self.is_user_turn_pending_or_running()
++                && matches!(
++                    source,
++                    UserMessageSource::Prompt | UserMessageSource::DirectEnter
++                )
++        });
++        let target_model = temporary
++            .as_ref()
++            .map_or_else(|| self.current_model(), |(model, _)| model.as_str());
+         if (!user_message.local_images.is_empty() || !user_message.remote_image_urls.is_empty())
+-            && !self.current_model_supports_images()
++            && !self.model_supports_images(target_model)
+         {
+             let UserMessage {
+                 text,
+@@ -497,7 +508,11 @@ impl ChatWidget {
+             }
+         }
+ 
+-        let effective_mode = self.effective_collaboration_mode();
++        let mut effective_mode = self.effective_collaboration_mode();
++        if let Some((model, effort)) = &temporary {
++            effective_mode =
++                effective_mode.with_updates(Some(model.clone()), Some(Some(effort.clone())), None);
++        }
+         let error = if effective_mode.model().trim().is_empty() {
+             Some("Thread model is unavailable. Wait for the thread to finish syncing or choose a model before sending input.".to_string())
+         } else {
+@@ -568,7 +583,13 @@ impl ChatWidget {
+             source,
+             compare_key: Self::pending_steer_compare_key_from_items(&items),
+         });
+-        let service_tier = self.service_tier_update_for_core();
++        let service_tier = crate::service_tier_resolution::service_tier_update_for_core(
++            self.config.service_tier.as_deref(),
++            self.local_settings.notices.fast_default_opt_out,
++            self.config.features.get(),
++            effective_mode.model(),
++            &self.model_catalog.try_list_models().unwrap_or_default(),
++        );
+         let active_permission_profile = self.config.permissions.active_permission_profile();
+         let op = AppCommand::user_turn(
+             if source == UserMessageSource::SafetyRecourse {
+@@ -619,6 +640,17 @@ impl ChatWidget {
+         if source != UserMessageSource::SafetyRecourse && !self.submit_op(op.clone()) {
+             return (false, None);
+         }
++        if let Some(temporary) = temporary {
++            self.next_prompt_model = None;
++            self.sync_image_paste_enabled();
++            self.model_restore = Some(model_command::ModelRestore {
++                client_id: client_user_message_id.clone(),
++                turn_id: None,
++                original: self.effective_collaboration_mode(),
++                temporary,
++                tier: self.configured_service_tier(),
++            });
++        }
+         if source != UserMessageSource::QuestionAnswer {
+             self.bottom_pane.clear_pending_questions();
+         }
+diff --git a/codex-rs/tui/src/chatwidget/model_command.rs b/codex-rs/tui/src/chatwidget/model_command.rs
+index e08bca385d49d6150f142bac5a5c3ab2e6419b71..47954bba275adcdb0621ab416e4e34200d6e52f7 100644
+--- a/codex-rs/tui/src/chatwidget/model_command.rs
++++ b/codex-rs/tui/src/chatwidget/model_command.rs
+@@ -142,7 +142,65 @@ fn resolve_model_command(chat: &ChatWidget, args: &str) -> Result<ModelCommand,
+     })
+ }
+ 
++pub(super) struct ModelRestore {
++    pub(super) client_id: String,
++    pub(super) turn_id: Option<String>,
++    pub(super) original: codex_protocol::config_types::CollaborationMode,
++    pub(super) temporary: (String, ReasoningEffort),
++    pub(super) tier: Option<String>,
++}
++
+ impl ChatWidget {
++    /// An accepted explicit selection supersedes a pending one-turn restoration,
++    /// including selection of the temporary model itself.
++    pub(crate) fn cancel_one_turn_restore(&mut self) {
++        self.model_restore = None;
++        if self.next_prompt_model.take().is_some() {
++            self.sync_image_paste_enabled();
++        }
++    }
++
++    pub(crate) fn remember_model_selection(&mut self) {
++        if !self.current_model().is_empty() {
++            self.previous_selection = Some(self.selected_model_and_effort());
++        }
++        if self.next_prompt_model.take().is_some() {
++            self.add_info_message("Next-turn model cleared.".into(), None);
++        }
++    }
++
++    pub(super) fn restore_prompt_model(&mut self, turn_id: &str) {
++        let Some(saved) = self
++            .model_restore
++            .take_if(|s| s.turn_id.as_deref() == Some(turn_id))
++        else {
++            return;
++        };
++        let mode = self.effective_collaboration_mode();
++        // Do not undo a subsequent explicit selection or an automatic fallback.
++        if mode != saved.original
++            && (mode.model() != saved.temporary.0
++                || mode.reasoning_effort().as_ref() != Some(&saved.temporary.1))
++        {
++            return;
++        }
++        let original = saved.original;
++        self.set_effective_collaboration_mode(original.clone());
++        self.set_service_tier(saved.tier);
++        self.submit_op(crate::app_command::AppCommand::override_turn_context(
++            None,
++            None,
++            None,
++            None,
++            None,
++            Some(original.model().to_owned()),
++            Some(original.reasoning_effort()),
++            None,
++            self.service_tier_update_for_core(),
++            Some(original),
++        ));
++    }
++
+     pub(crate) fn persistent_mode_available(&self) -> bool {
+         !self.model_catalog.provider_may_have_changed()
+             && !self.restrict_model_picker_to_luna_reserve()
+@@ -227,6 +285,42 @@ impl ChatWidget {
+     }
+ 
+     pub(super) fn handle_model_command_args(&mut self, args: &str) {
++        let previous;
++        let args = if args == "previous" {
++            let Some((model, effort)) = self.previous_selection.as_ref() else {
++                self.add_error_message("No previous model selection in this session.".into());
++                return;
++            };
++            previous = effort.as_ref().map_or_else(
++                || model.clone(),
++                |level| format!("{model} --reasoning={level}"),
++            );
++            &previous
++        } else {
++            args
++        };
++        let once = args.split_whitespace().next() == Some("once");
++        let args = if once {
++            args.trim_start_matches(char::is_whitespace)
++                .strip_prefix("once")
++                .unwrap_or_default()
++                .trim()
++        } else {
++            args
++        };
++        if once && args == "cancel" {
++            self.next_prompt_model = None;
++            self.sync_image_paste_enabled();
++            self.add_info_message("Next-turn model cleared.".into(), None);
++            return;
++        }
++        if once && args.is_empty() {
++            self.add_error_message(
++                "Use /model once <model> [--reasoning=<level>] or /model once --reasoning=<level>."
++                    .into(),
++            );
++            return;
++        }
+         let command = match resolve_model_command(self, args) {
+             Ok(command) => command,
+             Err(error) => {
+@@ -240,6 +334,30 @@ impl ChatWidget {
+             service_tier,
+         } = command;
+         let warning = self.ultra_reasoning_concurrency_warning(&effort);
++        if once {
++            if self.thread_params_mode == crate::ThreadParamsMode::Cloud
++                || service_tier.is_some()
++                || model == crate::model_catalog::LUNA_RESERVE_MODEL
++                || self
++                    .model_catalog
++                    .models()
++                    .iter()
++                    .any(|m| m.model == model && m.model_specialty.is_some())
++            {
++                self.add_error_message("One-turn selection requires a regular local or remote model and no --speed option.".into());
++                return;
++            }
++            self.add_info_message(
++                format!("Next prompt only · {model} · {effort}"),
++                Some("/model once cancel to clear".into()),
++            );
++            self.next_prompt_model = Some((model, effort));
++            self.sync_image_paste_enabled();
++            if let Some(warning) = warning {
++                self.add_warning_message(warning);
++            }
++            return;
++        }
+         let thread_id = self.sparkle_thread_for_picker_action(&model);
+         self.set_queue_autosend_suppressed(/*suppressed*/ true);
+         let scoped = self.scope_model_picker_event();
+diff --git a/codex-rs/tui/src/chatwidget/protocol.rs b/codex-rs/tui/src/chatwidget/protocol.rs
+index f0ab1da179426626f3e2de6c238e1ab611e9eb06..35497cd4626c6ef36cdd7e2e8801898ba4799c61 100644
+--- a/codex-rs/tui/src/chatwidget/protocol.rs
++++ b/codex-rs/tui/src/chatwidget/protocol.rs
+@@ -549,6 +549,9 @@ impl ChatWidget {
+         let mut question_drafts = None;
+         let live_turn =
+             replay_kind.is_none() && self.last_turn_id() == Some(notification.turn.id.as_str());
++        if replay_kind.is_none() && notification.turn.status != TurnStatus::InProgress {
++            self.restore_prompt_model(&notification.turn.id);
++        }
+         let mut recourse = self.safety_recourse.take_if(|_| live_turn);
+         let was_replaying_turn_completion = self.thread_usage.replaying_turn_completion;
+         self.thread_usage.replaying_turn_completion = replay_kind.is_some();
+diff --git a/codex-rs/tui/src/chatwidget/settings.rs b/codex-rs/tui/src/chatwidget/settings.rs
+index 4e3f38218c2ffa6da52be48657e3a2f4ee8c304e..090717d94b6d312fc4f23811fec3e0a82569af11 100644
+--- a/codex-rs/tui/src/chatwidget/settings.rs
++++ b/codex-rs/tui/src/chatwidget/settings.rs
+@@ -382,6 +382,7 @@ impl ChatWidget {
+     /// Set the model in the widget's config copy and stored collaboration mode.
+     pub(crate) fn set_model(&mut self, model: &str) {
+         if model != self.current_model() {
++            self.remember_model_selection();
+             self.queue_unavailable_daybreak_disable(model);
+             if self.current_model() == crate::model_catalog::LUNA_RESERVE_MODEL {
+                 self.clear_reserve_return();
+@@ -464,7 +465,19 @@ impl ChatWidget {
+     /// We intentionally default to `true` when model metadata cannot be read so transient catalog
+     /// failures do not hard-block user input in the UI.
+     pub(super) fn current_model_supports_images(&self) -> bool {
+-        let model = self.current_model();
++        self.model_supports_images(self.draft_image_model())
++    }
++
++    fn draft_image_model(&self) -> &str {
++        if !self.is_user_turn_pending_or_running()
++            && let Some((model, _)) = &self.next_prompt_model
++        {
++            return model;
++        }
++        self.current_model()
++    }
++
++    pub(super) fn model_supports_images(&self, model: &str) -> bool {
+         self.model_catalog
+             .try_list_models()
+             .ok()
+@@ -489,7 +502,7 @@ impl ChatWidget {
+     pub(super) fn image_inputs_not_supported_message(&self) -> String {
+         format!(
+             "Model {} does not support image inputs. Remove images or switch models.",
+-            self.current_model()
++            self.draft_image_model()
+         )
+     }
+ 
+diff --git a/codex-rs/tui/src/chatwidget/tests/session_model_selection_tests.rs b/codex-rs/tui/src/chatwidget/tests/session_model_selection_tests.rs
+index efc0b3c3eea3be4b53c7fca0ad5128019fff2b03..94ee03eb4faf2d8ba417850a0d1df352c36148f6 100644
+--- a/codex-rs/tui/src/chatwidget/tests/session_model_selection_tests.rs
++++ b/codex-rs/tui/src/chatwidget/tests/session_model_selection_tests.rs
+@@ -297,3 +297,119 @@ async fn provider_switch_blocks_cached_choices_in_old_and_new_chats() {
+         );
+     }
+ }
++
++#[tokio::test]
++async fn previous_model_replays_the_prior_effort_and_swaps_back() {
++    let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
++    chat.thread_id = Some(ThreadId::new());
++    let mut first = get_available_model(&chat, "gpt-5.5");
++    first.show_in_picker = true;
++    let mut second = first.clone();
++    second.model = "second".into();
++    set_test_model_catalog(&mut chat, vec![first, second]);
++    chat.set_reasoning_effort(Some(ReasoningEffortConfig::High));
++    chat.set_model("second");
++    for expected in ["gpt-5.5", "second"] {
++        while events.try_recv().is_ok() {}
++        chat.handle_model_command_args("previous");
++        assert_matches!(events.try_recv(), Ok(AppEvent::SelectSessionModel {
++            model, effort: Some(ReasoningEffortConfig::High), service_tier: None,
++        }) if model == expected);
++        chat.set_model(expected);
++    }
++}
++
++#[tokio::test]
++async fn one_turn_selection_survives_empty_input_and_restores_after_admission() {
++    use crate::app_server_session::user_message_submission::UserMessageAdmission;
++    let (mut chat, _events, mut ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
++    chat.thread_id = Some(ThreadId::new());
++    let mut preset = get_available_model(&chat, "gpt-5.5");
++    preset.model = "temporary".into();
++    preset.model_specialty = None;
++    preset.show_in_picker = true;
++    set_test_model_catalog(&mut chat, vec![preset]);
++    let original = chat.effective_collaboration_mode();
++    chat.handle_model_command_args("once temporary --reasoning=high");
++    chat.handle_key_event(KeyCode::Enter.into());
++    assert!(chat.next_prompt_model.is_some());
++    chat.bottom_pane
++        .set_composer_text("hello".into(), vec![], vec![]);
++    chat.handle_key_event(KeyCode::Enter.into());
++    let turn = next_submit_op(&mut ops);
++    let Op::UserTurn {
++        client_user_message_id,
++        model,
++        effort,
++        collaboration_mode,
++        ..
++    } = &turn
++    else {
++        panic!("expected prompt")
++    };
++    assert_eq!(model, "temporary");
++    assert_eq!(effort, &Some(ReasoningEffortConfig::High));
++    if let Some(mode) = collaboration_mode {
++        assert_eq!(mode.model(), "temporary");
++    }
++    assert!(chat.next_prompt_model.is_none());
++    chat.user_message_admitted(
++        UserMessageAdmission::StartResponse("one".into()),
++        &turn,
++        client_user_message_id,
++    );
++    handle_turn_started(&mut chat, "one");
++    chat.set_effective_collaboration_mode(original.with_updates(
++        Some(model.clone()),
++        Some(effort.clone()),
++        None,
++    ));
++    handle_turn_completed(&mut chat, "one", None);
++    assert_eq!(chat.effective_collaboration_mode(), original);
++    assert!(chat.model_restore.is_none());
++    chat.bottom_pane
++        .set_composer_text("again".into(), vec![], vec![]);
++    chat.handle_key_event(KeyCode::Enter.into());
++    assert_matches!(next_submit_op(&mut ops), Op::UserTurn { model, effort, .. }
++        if model == original.model() && effort == original.reasoning_effort());
++}
++
++#[tokio::test]
++async fn once_rejects_invalid_settings_and_can_be_cancelled() {
++    let (mut chat, _events, _ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
++    chat.thread_id = Some(ThreadId::new());
++    chat.handle_model_command_args("once --reasoning=invalid");
++    assert!(chat.next_prompt_model.is_none());
++    chat.handle_model_command_args("once --reasoning=high");
++    assert!(chat.next_prompt_model.is_some());
++    chat.handle_model_command_args("once cancel");
++    assert!(chat.next_prompt_model.is_none());
++}
++
++#[tokio::test]
++async fn model_cycle_wraps_and_skips_hidden_choices() {
++    use crossterm::event::KeyModifiers;
++
++    let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
++    chat.thread_id = Some(ThreadId::new());
++    let mut first = get_available_model(&chat, "gpt-5.5");
++    first.show_in_picker = true;
++    let mut hidden = first.clone();
++    hidden.model = "hidden".into();
++    hidden.show_in_picker = false;
++    let mut second = first.clone();
++    second.model = "second".into();
++    let mut third = first.clone();
++    third.model = "third".into();
++    set_test_model_catalog(&mut chat, vec![first, hidden, second, third]);
++    for (modifiers, expected) in [
++        (KeyModifiers::ALT, "second"),
++        (KeyModifiers::ALT | KeyModifiers::SHIFT, "third"),
++    ] {
++        while events.try_recv().is_ok() {}
++        chat.handle_key_event(KeyEvent::new(KeyCode::Char('m'), modifiers));
++        assert_matches!(events.try_recv(), Ok(AppEvent::SelectSessionModel {
++            model, ..
++        }) if model == expected);
++    }
++}
