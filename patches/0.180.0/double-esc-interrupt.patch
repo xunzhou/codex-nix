@@ -1275,7 +1275,7 @@ index 1a21a5342811c74b8c5e7a5974591b8cf07ac072..14df31f374d9489da0f83746178ebdb0
  }
  
 diff --git a/codex-rs/tui/src/chatwidget/tests/review_mode.rs b/codex-rs/tui/src/chatwidget/tests/review_mode.rs
-index 8ee205f47aca4d5de0ab3f0a1c6f0eb35cfa1c2f..6d56a0cc61341681d5bb0c6e2b1f1e6bea0d3160 100644
+index 8ee205f47aca4d5de0ab3f0a1c6f0eb35cfa1c2f..a95a8d6465a22c78511e2c49d3a5d7944f0995a0 100644
 --- a/codex-rs/tui/src/chatwidget/tests/review_mode.rs
 +++ b/codex-rs/tui/src/chatwidget/tests/review_mode.rs
 @@ -913,6 +913,8 @@ async fn esc_interrupt_sends_all_pending_steers_immediately_and_keeps_existing_d
@@ -1312,7 +1312,7 @@ index 8ee205f47aca4d5de0ab3f0a1c6f0eb35cfa1c2f..6d56a0cc61341681d5bb0c6e2b1f1e6b
  async fn last_steer_receipt_arrives_between_esc_and_interrupt() {
 +    let after_second_escape = check_last_steer_receipt(false).await;
 +    let before_second_escape = check_last_steer_receipt(true).await;
-+    assert_eq!(before_second_escape, after_second_escape);
++    insta::assert_snapshot!(before_second_escape, @"■ Conversation interrupted - use /feedback if something went wrong");
 +    insta::assert_snapshot!(after_second_escape, @"• Interrupted. Send a follow-up to continue.");
 +}
 +
