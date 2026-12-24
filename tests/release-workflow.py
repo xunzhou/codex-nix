@@ -186,6 +186,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn('apt-get install -y bubblewrap', workflow)
             self.assertIn('--command python3 tests/nextest-flags.py', BUILD_ACTION if name == 'update' else workflow)
 
+    def test_arm64_limits_concurrent_links_and_provisions_swap(self):
+        arm = JOBS['native-arm64']
+        self.assertIn("CARGO_BUILD_JOBS: '1'", arm)
+        self.assertLess(arm.index('run: bash scripts/setup-build-swap.sh'),
+                        arm.index('python3 scripts/install-source-codex.py --build-only'))
+
     def test_swap_setup_refuses_local_machine(self):
         result = subprocess.run(['bash', str(ROOT / 'scripts/setup-build-swap.sh')],
                                 env={'PATH': os.environ['PATH']}, capture_output=True, text=True)
