@@ -305,7 +305,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     env:
-      CARGO_BUILD_JOBS: '2'
+      # Avoid overlapping the two optimized binary links on the hosted ARM runner.
+      CARGO_BUILD_JOBS: '1'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -332,6 +333,8 @@ jobs:
             test "$EXPECTED_SHA" = "$EXPECTED_BASE"
           fi
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Add swap for optimized ARM64 builds
+        run: bash scripts/setup-build-swap.sh
       - name: Configure ARM64 musl toolchain
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
@@ -344,6 +347,10 @@ jobs:
           df -h "$RUNNER_TEMP"
       - name: Build and verify static binaries
         run: |
+          # Leave memory and CPU evidence even if the runner shuts down mid-link.
+          vmstat -w -t 60 &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
           export CODEX_PATCH_CACHE="$RUNNER_TEMP/codex-patched"
           archive="$RUNNER_TEMP/codex-arm64.tar.gz"
           python3 scripts/install-source-codex.py --build-only --output "$archive"
