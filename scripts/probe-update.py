@@ -56,7 +56,11 @@ def api(path, attempts=3):
             if result.returncode == 0:
                 return json.loads(result.stdout)
             # Only known transient GET failures may retry or use smaller pages.
-            if not re.search(r'HTTP (?:500|502|503|504)\b', result.stderr):
+            # A large release listing can be cancelled before gh gets a status.
+            cancelled = re.fullmatch(
+                r'stream error: stream ID [0-9]+; CANCEL; received from peer',
+                result.stderr.strip())
+            if not cancelled and not re.search(r'HTTP (?:500|502|503|504)\b', result.stderr):
                 raise ValueError('GitHub release metadata request failed')
             if attempt == attempts - 1:
                 raise TransientMetadataError('GitHub metadata temporarily unavailable')
@@ -69,6 +73,7 @@ def upstream_releases():
     try:
         batch = api('repos/openai/codex/releases?per_page=100', attempts=1)
     except TransientMetadataError:
+        print('Upstream release listing interrupted, retrying in smaller pages', file=sys.stderr)
         result = []
         for page in range(1, 21):
             batch = api(f'repos/openai/codex/releases?per_page=5&page={page}')
