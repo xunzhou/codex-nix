@@ -24,6 +24,10 @@ ROOT = Path(__file__).resolve().parent.parent
 NON_PACKAGING_FILES = ('README.md', 'AGENTS.md', 'PATCHES.md', '.github/workflows/check.yml',
                        'scripts/probe-update.py', 'scripts/route-release.py',
                        'scripts/maintain.py', 'tests/maintain.py',
+                       'scripts/dots.py', 'scripts/release_listing.py', 'tests/dots.py',
+                       'scripts/alpha-check.py', 'tests/alpha-check.py', 'ALPHA.md',
+                       'scripts/feature.py', 'tests/feature.py', 'FEATURES.md', 'justfile',
+                       'scripts/pr-evidence.py', 'tests/pr-evidence.py', 'DOTS.md',
                        'tests/update-probe.py', 'tests/route-release.py')
 # Rechecking a publication script on push can leave the existing Nix tag in
 # place. Scheduled recovery compares only Nix inputs and the native recipe
@@ -61,6 +65,16 @@ def api(path, attempts=3):
             if attempt == attempts - 1:
                 raise TransientMetadataError('GitHub metadata temporarily unavailable')
         time.sleep(attempt + 1)
+
+
+def discover_releases():
+    if os.environ.get('CODEX_COMPACT_RELEASES') == '1':
+        from release_listing import Interrupted, listing
+        try:
+            return listing()
+        except Interrupted:
+            print('Compact listing interrupted, using REST', file=sys.stderr)
+    return upstream_releases()
 
 
 def upstream_releases():
@@ -268,7 +282,7 @@ def probe(event, version='', retry=False, claim=False):
         if not published(release) or release.get('tag_name') != 'rust-v' + version:
             raise ValueError('requested upstream release is not published stable')
     else:
-        versions = [match[1] for release in upstream_releases()
+        versions = [match[1] for release in discover_releases()
                     if published(release) and isinstance(release.get('tag_name'), str)
                     and (match := STABLE.fullmatch(release['tag_name']))]
         if not versions:

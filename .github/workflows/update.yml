@@ -81,6 +81,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.event_name != 'push' && github.token || '' }}
           EVENT_NAME: ${{ github.event_name }}
+          CODEX_COMPACT_RELEASES: '1'
           REQUESTED_VERSION: ${{ inputs.version }}
           RETRY: ${{ inputs.retry }}
           GIT_AUTHOR_NAME: github-actions[bot]

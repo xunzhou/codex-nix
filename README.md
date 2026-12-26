@@ -188,3 +188,11 @@ points to a different file. This local check cannot detect every launcher
 or Nix profile change.
 
 </details>
+
+## Maintenance
+
+- [Develop and test one feature](FEATURES.md)
+- [Check the patch stack against an alpha](ALPHA.md)
+- [Handle upstream release notifications](DOTS.md)
+
+Run `just --list` for local shortcuts. The Python commands work without Just.
