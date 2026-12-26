@@ -50,6 +50,9 @@ with Path(os.environ['PROBE_CALLS']).open('a') as stream:
 if path not in fixtures:
     sys.exit(1)
 value = fixtures[path]
+if isinstance(value, dict) and '__raw' in value:
+    print(value['__raw'])
+    sys.exit(0)
 if isinstance(value, dict) and '__http_error' in value:
     print('HTTP ' + str(value['__http_error']), file=sys.stderr)
     fixtures[path] = value['then']
@@ -142,7 +145,7 @@ print(json.dumps(value))
         self.assertFalse(self.run_probe('--event', 'workflow_dispatch', '--version', '0.173.0', '--retry', '--claim')['build'])
         self.assertEqual(len(self.git('ls-remote', '--refs', 'origin').splitlines()), 1)
 
-    def push_fixture(self):
+    def push_fixture(self, *, packaged_recipe=False):
         """Populate the offline origin with a release built from a known source commit."""
         for key in ('GH_TOKEN', 'GITHUB_TOKEN'):
             self.env.pop(key, None)
@@ -151,8 +154,16 @@ print(json.dumps(value))
         version = '0.172.0'
         manifest = self.repo / 'build.json'
         config = json.loads(manifest.read_text())
-        profile = next(iter(config['profiles']))
-        config['releases'] = {version: {'profile': profile, 'patches': []}}
+        if packaged_recipe:
+            config = json.loads((ROOT / 'build.json').read_text())
+            version = config['default_version']
+            for patch in config['releases'][version]['patches']:
+                target = self.repo / 'patches' / patch
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / 'patches' / patch, target)
+        else:
+            profile = next(iter(config['profiles']))
+            config['releases'] = {version: {'profile': profile, 'patches': []}}
         manifest.write_text(json.dumps(config))
         self.git('add', '.')
         self.git('commit', '-qm', 'Published packaging inputs')
@@ -164,8 +175,9 @@ print(json.dumps(value))
         native = runpy.run_path(str(installer))
         recipe = native['load_recipe'](manifest, version)
         names = [f'codex-{tag}-{suffix}' for suffix in ('manifest.json', 'SHA256SUMS', 'x86_64-linux.nar.zst')]
+        patches = [self.repo / 'patches' / name for name in recipe['patches']]
         for machine in ('x86_64', 'aarch64'):
-            key = native['recipe_key'](recipe, [], version, machine=machine)
+            key = native['recipe_key'](recipe, patches, version, machine=machine)
             names.extend([f'codex-native-{key}-linux-{machine}.tar.gz', f'codex-recipe-{key}.tar.gz'])
         assets = [dict(name=name, state='uploaded', size=20, digest='sha256:' + 'c' * 64) for name in names]
         self.complete = dict(release('bundle-' + tag), target_commitish=base,
@@ -187,10 +199,24 @@ assert all(arg in ('--disable', '--silent', '--show-error', '--proto', '--connec
 assert not any(os.getenv(key) for key in ('GH_TOKEN', 'GITHUB_TOKEN'))
 with Path(os.environ['PUSH_GETS']).open('a') as log:
     print(urls[0], file=log)
+if os.getenv('PUSH_CURL_EXIT'):
+    sys.exit(int(os.environ['PUSH_CURL_EXIT']))
 print(os.environ['PUSH_REPLY'])
 print(os.environ['PUSH_HTTP_STATUS'], end='')
 ''')
         curl.chmod(0o755)
+
+    def test_diagnostic_only_push_with_packaged_recipes(self):
+        self.push_fixture(packaged_recipe=True)
+        self.commit_push_change('scripts/probe-update.py', 'tests/update-probe.py')
+        self.assertEqual(self.run_probe('--event', 'push')['reason'], 'published-inputs-unchanged')
+        for recipe in [a for a in self.complete['assets'] if a['name'].startswith('codex-recipe-')]:
+            incomplete = dict(self.complete, assets=[a for a in self.complete['assets'] if a != recipe])
+            self.env['PUSH_REPLY'] = json.dumps(incomplete)
+            self.assertTrue(self.run_probe('--event', 'push')['build'])
+        self.env['PUSH_REPLY'] = json.dumps(self.complete)
+        self.commit_push_change('package.nix')
+        self.assertTrue(self.run_probe('--event', 'push')['build'])
 
     def commit_push_change(self, *paths):
         for path in paths:
@@ -220,6 +246,7 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
         self.assertEqual(len(gets.read_text().splitlines()), 1)
         self.assertFalse((self.root / 'calls').exists(), 'push invoked authenticated gh API')
         self.assertEqual(self.git('ls-remote', '--refs', 'origin'), refs)
+        return result
 
     def test_published_route_only_push_skips_without_claim(self):
         self.push_fixture()
@@ -276,9 +303,15 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
     def test_unreadable_push_metadata_fails_closed(self):
         self.push_fixture()
         self.commit_push_change('scripts/route-release.py')
-        for status, body in [('200', '{'), ('403', '{}')]:
+        for status, body, label in [('200', 'private', 'invalid JSON'), ('403', 'private', 'HTTP 403'),
+                                    ('429', '{}', 'HTTP 429'), ('private', '{}', 'HTTP unknown'),
+                                    ('200', '[]', 'invalid release fields')]:
             with self.subTest(status=status):
-                self.check_push(build=False, status=status, body=body, success=False)
+                result = self.check_push(build=False, status=status, body=body, success=False)
+                self.assertEqual(result.stderr.strip(), f'public Latest: {label}; no build authorized')
+        self.env['PUSH_CURL_EXIT'] = '18'
+        result = self.check_push(build=False, success=False)
+        self.assertIn('curl exit 18', result.stderr)
 
     def test_read_only_preflight_and_explicit_failed_attempt_retry(self):
         self.assertTrue(self.run_probe('--event', 'schedule')['build'])
@@ -444,6 +477,52 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
             self.run_probe('--event', 'schedule', '--claim', success=False)
             self.assertEqual((self.root / 'calls').read_text().splitlines(), [endpoint])
             self.assertEqual(len(self.git('ls-remote', '--refs', 'origin').splitlines()), 1)
+
+    def test_schedule_api_diagnostics_reveal_only_phase_and_category(self):
+        upstream = 'repos/openai/codex/releases?per_page=100'
+        fallback = 'repos/openai/codex/releases?per_page=5&page=1'
+        patched = 'repos/xunzhou/codex-nix/releases?per_page=100&page=1'
+        stable = [release('rust-v0.173.0')]
+        for listing, endpoint, reply, expected in (
+                (stable, upstream, {'__http_error': '403 private', 'then': []},
+                 'upstream release list: HTTP 403'),
+                (stable, upstream, {'__http_error': 'private', 'then': []},
+                 'upstream release list: command failed'),
+                ({'__http_error': 504, 'then': []}, fallback, {'__raw': 'private'},
+                 'upstream fallback page 1: invalid JSON'),
+                (stable, patched, {'__raw': 'private'}, 'patched release list: invalid JSON')):
+            with self.subTest(expected=expected):
+                self.fixtures[upstream] = listing
+                self.fixtures[endpoint] = reply
+                self.save()
+                result = self.run_probe('--event', 'schedule', success=False)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr.strip(), expected + '; no build authorized')
+
+    def test_output_write_and_release_metadata_are_sanitized(self):
+        self.published_pin()
+        result = self.run_probe('--event', 'schedule', '--output', str(self.root / 'private' / 'out'), success=False)
+        self.assertEqual(result.stderr.strip(), 'job output: I/O failure; no build authorized')
+        for endpoint, args, phase in (
+                ('repos/xunzhou/codex-nix/releases/latest', ['--event', 'schedule'], 'patched Latest'),
+                ('repos/openai/codex/releases/tags/rust-v0.172.0',
+                 ['--event', 'workflow_dispatch', '--version', '0.172.0'], 'upstream release metadata')):
+            self.fixtures[endpoint] = {'__raw': 'private'}
+            self.save()
+            result = self.run_probe(*args, success=False)
+            self.assertEqual(result.stderr.strip(), phase + ': invalid JSON; no build authorized')
+
+    def test_local_phase_diagnostics(self):
+        self.env['GITHUB_REF'] = 'private'
+        result = self.run_probe('--event', 'schedule', '--claim', success=False)
+        self.assertEqual(result.stderr.strip(), 'claim: invalid data or operation failed; no build authorized')
+        (self.repo / 'build.json').write_text('private')
+        result = self.run_probe('--event', 'schedule', success=False)
+        self.assertEqual(result.stderr.strip(), 'manifest: invalid data or operation failed; no build authorized')
+        (self.bin / 'git').write_text('#!/bin/sh\necho private >&2\nexit 1\n')
+        (self.bin / 'git').chmod(0o755)
+        result = self.run_probe('--event', 'schedule', success=False)
+        self.assertEqual(result.stderr.strip(), 'Git: command failed; no build authorized')
 
     def test_older_listing_cannot_downgrade_pin(self):
         self.fixtures['repos/openai/codex/releases?per_page=100'] = [release('rust-v0.171.0')]
