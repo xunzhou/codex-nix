@@ -61,3 +61,7 @@ PR and release checks.
 The CLI preserves existing scratch checkouts. Before starting a new iteration,
 move the finished feature directory (including its state file) somewhere safe
 under `.scratch/`. Changes in that ignored directory are local only.
+
+The optional Just shortcuts are `just feature-new NAME`, `just feature-edit NAME`,
+`just feature-test NAME` and `just feature-export NAME`. Pass extra options
+after the name as in `just feature-test session-bookmarks --test codex-tui::bookmark_restores_session`.

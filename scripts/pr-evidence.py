@@ -9,7 +9,7 @@ WORKFLOW = '.github/workflows/check.yml'
 # Exact paths only. Everything else (including this script and the workflow)
 # needs the full build. The check job always exercises the changed tooling.
 TOOLS = {
-    'README.md', 'AGENTS.md', 'PATCHES.md', 'FEATURES.md',
+    'README.md', 'AGENTS.md', 'PATCHES.md', 'FEATURES.md', 'DOTS.md', 'ALPHA.md', 'justfile',
     'scripts/maintain.py', 'tests/maintain.py',
     'scripts/release_listing.py', 'scripts/probe-update.py', 'tests/update-probe.py',
     'scripts/route-release.py', 'tests/route-release.py',

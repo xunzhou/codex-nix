@@ -17,8 +17,14 @@ runs:
         output=$(nix eval --raw ".#codex.$ATTRIBUTE.outPath")
         echo "path=$output" >> "$GITHUB_OUTPUT"
         echo "key=codex-deps-v2-${output##*/}" >> "$GITHUB_OUTPUT"
+        if nix-store --check-validity "$output" 2>/dev/null; then
+          echo "local=true" >> "$GITHUB_OUTPUT"
+        fi
 
     - id: restore
+      if: steps.output.outputs.local != 'true'
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
       continue-on-error: true
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -39,6 +45,13 @@ runs:
           echo "::warning::Could not import the cached dependency output; rebuilding locally."
         fi
 
+    - name: Release transfer space before any local rebuild
+      if: steps.restore.outcome != 'skipped'
+      shell: bash
+      env:
+        ATTRIBUTE: ${{ inputs.attribute }}
+      run: rm -rf -- "${RUNNER_TEMP:?}/codex-deps-$ATTRIBUTE"
+
     - name: Realize dependencies
       shell: bash
       env:
@@ -52,7 +65,7 @@ runs:
 
     - name: Export dependency output
       id: export
-      if: steps.restore.outputs.cache-hit != 'true'
+      if: steps.output.outputs.local != 'true' && steps.restore.outputs.cache-hit != 'true'
       shell: bash
       env:
         CACHE: ${{ runner.temp }}/codex-deps-${{ inputs.attribute }}
