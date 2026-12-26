@@ -2,6 +2,7 @@
 """Decide whether to start the stable updater before installing build tools."""
 import argparse
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 import json
@@ -37,43 +38,75 @@ NIX_INPUTS = ('flake.nix', 'flake.lock', 'package.nix', 'build.json', 'patches',
               'tests/patch-coverage.json')
 
 
-def command(*args):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=120)
-    if result.returncode:
-        raise ValueError('release probe command failed: ' + args[0])
+class ProbeDiagnostic(ValueError):
+    """Public message constructed only from fixed labels and validated status."""
+
+
+@contextmanager
+def phase(label):
+    try:
+        yield
+    except ProbeDiagnostic:
+        raise
+    except subprocess.TimeoutExpired:
+        raise ProbeDiagnostic(f'{label}: timeout') from None
+    except OSError:
+        raise ProbeDiagnostic(f'{label}: I/O failure') from None
+    except (ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        raise ProbeDiagnostic(f'{label}: invalid data or operation failed') from None
+
+
+def command(*args, label='Git'):
+    with phase(label):
+        result = subprocess.run(args, capture_output=True, text=True, timeout=120)
+        if result.returncode:
+            raise ProbeDiagnostic(f'{label}: command failed')
     return result.stdout
 
 
-class TransientMetadataError(ValueError):
+class TransientMetadataError(ProbeDiagnostic):
     pass
 
 
-def api(path, attempts=3):
+def api(path, label, attempts=3):
     for attempt in range(attempts):
         try:
             result = subprocess.run(['gh', 'api', '--method', 'GET', path],
                                     capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired as error:
             if attempt == attempts - 1:
-                raise TransientMetadataError('GitHub metadata request timed out') from error
+                raise TransientMetadataError(f'{label}: timeout') from error
+        except (OSError, UnicodeError):
+            raise ProbeDiagnostic(f'{label}: invocation or decoding failed') from None
         else:
             if result.returncode == 0:
-                return json.loads(result.stdout)
+                try:
+                    return json.loads(result.stdout)
+                except ValueError:
+                    raise ProbeDiagnostic(f'{label}: invalid JSON') from None
+            status = re.search(r'\bHTTP ([1-5][0-9]{2})\b', result.stderr)
+            detail = 'HTTP ' + status[1] if status else 'command failed'
             # Only known transient GET failures may retry or use smaller pages.
-            if not re.search(r'HTTP (?:500|502|503|504)\b', result.stderr):
-                raise ValueError('GitHub release metadata request failed')
+            cancelled = re.fullmatch(
+                r'stream error: stream ID [0-9]+; CANCEL; received from peer',
+                result.stderr.strip())
+            if cancelled:
+                detail = 'peer cancellation'
+            if not cancelled and not re.search(r'HTTP (?:500|502|503|504)\b', result.stderr):
+                raise ProbeDiagnostic(f'{label}: {detail}')
             if attempt == attempts - 1:
-                raise TransientMetadataError('GitHub metadata temporarily unavailable')
+                raise TransientMetadataError(f'{label}: {detail}')
         time.sleep(attempt + 1)
 
 
 def discover_releases():
     if os.environ.get('CODEX_COMPACT_RELEASES') == '1':
-        from release_listing import Interrupted, listing
-        try:
-            return listing()
-        except Interrupted:
-            print('Compact listing interrupted, using REST', file=sys.stderr)
+        with phase('upstream GraphQL release list'):
+            from release_listing import Interrupted, listing
+            try:
+                return listing()
+            except Interrupted:
+                print('Compact listing interrupted, using REST', file=sys.stderr)
     return upstream_releases()
 
 
@@ -81,19 +114,19 @@ def upstream_releases():
     # Match update.sh: select only from the first 100 published-list entries.
     # Malformed metadata and denials must not trigger a pagination fallback.
     try:
-        batch = api('repos/openai/codex/releases?per_page=100', attempts=1)
+        batch = api('repos/openai/codex/releases?per_page=100', 'upstream release list', attempts=1)
     except TransientMetadataError:
         result = []
         for page in range(1, 21):
-            batch = api(f'repos/openai/codex/releases?per_page=5&page={page}')
+            batch = api(f'repos/openai/codex/releases?per_page=5&page={page}', f'upstream fallback page {page}')
             if not isinstance(batch, list) or len(batch) > 5:
-                raise ValueError('invalid upstream release page')
+                raise ProbeDiagnostic(f'upstream fallback page {page}: invalid shape')
             result.extend(batch)
             if len(batch) < 5:
                 break
         return result
     if not isinstance(batch, list) or len(batch) > 100:
-        raise ValueError('invalid upstream release listing')
+        raise ProbeDiagnostic('invalid upstream release listing')
     return batch
 
 
@@ -101,13 +134,13 @@ def releases(repository):
     # Traverse complete pages; never decide from a failed or truncated listing.
     result = []
     for page in range(1, 101):
-        batch = api(f'repos/{repository}/releases?per_page=100&page={page}')
+        batch = api(f'repos/{repository}/releases?per_page=100&page={page}', 'patched release list')
         if not isinstance(batch, list) or len(batch) > 100:
-            raise ValueError('invalid release listing')
+            raise ProbeDiagnostic('patched release list: invalid page')
         result.extend(batch)
         if len(batch) < 100:
             return result
-    raise ValueError('release listing exceeds page limit')
+    raise ProbeDiagnostic('release listing exceeds page limit')
 
 
 def published(release):
@@ -115,23 +148,38 @@ def published(release):
             and release.get('prerelease') is False)
 
 
+class PushMetadataError(ValueError):
+    pass
+
+
 def public_latest():
     # Pushes have no Actions credential. Ignore user curl configuration as well.
     url = f'https://api.github.com/repos/{REPOSITORY}/releases/latest'
-    response = command('curl', '--disable', '--silent', '--show-error', '--proto', '=https',
-                       '--connect-timeout', '5', '--max-time', '20', '--write-out',
-                       '\n%{http_code}', url)
-    body, _, status = response.rpartition('\n')
+    try:
+        reply = subprocess.run(
+            ['curl', '--disable', '--silent', '--show-error', '--proto', '=https',
+             '--connect-timeout', '5', '--max-time', '20', '--write-out', '\n%{http_code}', url],
+            capture_output=True, text=True, timeout=120)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+        raise PushMetadataError('curl invocation, decoding or timeout') from error
+    if reply.returncode:
+        raise PushMetadataError(f'curl exit {reply.returncode}')
+    body, _, status = reply.stdout.rpartition('\n')
     if status == '404':
         return None
     if status != '200':
-        raise ValueError('public release metadata request failed')
-    release = json.loads(body)
+        code = status if re.fullmatch(r'[1-5][0-9]{2}', status) else 'unknown'
+        raise PushMetadataError('HTTP ' + code)
+    try:
+        release = json.loads(body)
+    except ValueError as error:
+        raise PushMetadataError('invalid JSON') from error
     if not isinstance(release, dict) or not isinstance(release.get('tag_name'), str):
-        raise ValueError('invalid public release metadata')
+        raise PushMetadataError('invalid release fields')
     return release
 
 
+@phase('Git comparison')
 def same_release_inputs(tag, revision, base, *, push):
     if not isinstance(revision, str) or not re.fullmatch('[0-9a-f]{40}', revision):
         return False
@@ -147,11 +195,12 @@ def same_release_inputs(tag, revision, base, *, push):
     ref = 'refs/tags/' + tag
     # The probe checkout fetches main without tags. Resolve lightweight and
     # annotated tags against the origin, never a branch named by target_commitish.
-    rows = command('git', 'ls-remote', 'origin', ref, ref + '^{}').splitlines()
+    rows = command('git', 'ls-remote', 'origin', ref, ref + '^{}', label='Git release tag').splitlines()
     refs = {name: sha for sha, name in (line.split('\t') for line in rows)}
     return refs.get(ref + '^{}', refs.get(ref)) == revision
 
 
+@phase('release fields or recipe')
 def complete_release(release, version, base, *, push=False, checkout=ROOT):
     if not published(release):
         return False
@@ -191,6 +240,7 @@ def complete_release(release, version, base, *, push=False, checkout=ROOT):
     return names <= seen and all(NATIVE_ASSET.fullmatch(name) for name in seen - names)
 
 
+@phase('attempt refs')
 def attempts(version, base):
     prefix = f'refs/tags/codex-update-v{version}-{base}-attempt-'
     refs = command('git', 'ls-remote', '--refs', 'origin', prefix + '*').splitlines()
@@ -207,6 +257,7 @@ def attempts(version, base):
     return prefix, entries
 
 
+@phase('attempt metadata')
 def previous_run(entry, version, base):
     number, value, ref = entry
     command('git', 'fetch', '--no-tags', 'origin', ref)
@@ -219,7 +270,7 @@ def previous_run(entry, version, base):
             or command('git', 'rev-parse', value + '^{tree}').strip()
                 != command('git', 'rev-parse', base + '^{tree}').strip()):
         raise ValueError('invalid attempt binding')
-    run = api(f'repos/{REPOSITORY}/actions/runs/{metadata["run"]}')
+    run = api(f'repos/{REPOSITORY}/actions/runs/{metadata["run"]}', 'attempt run metadata')
     if (run.get('id') != metadata['run'] or run.get('repository', {}).get('full_name') != REPOSITORY
             or run.get('path') != '.github/workflows/update.yml' or run.get('head_branch') != 'main'
             or run.get('event') not in ('schedule', 'workflow_dispatch')):
@@ -227,6 +278,7 @@ def previous_run(entry, version, base):
     return run
 
 
+@phase('claim')
 def push_claim(version, base, number, ref):
     if (os.environ.get('GITHUB_REPOSITORY') != REPOSITORY
             or os.environ.get('GITHUB_REF') != 'refs/heads/main'
@@ -234,7 +286,7 @@ def push_claim(version, base, number, ref):
         raise ValueError('claim requires this repository main Actions run')
     if command('git', 'ls-remote', '--refs', 'origin', 'refs/heads/main').split() != [base, 'refs/heads/main']:
         raise ValueError('main moved before claim')
-    command(sys.executable, 'scripts/publication_gate.py', 'verify')
+    command(sys.executable, 'scripts/publication_gate.py', 'verify', label='claim gate')
     # A tiny, gated commit records the owning run without changing any source.
     # Immutable numbered tags provide an atomic slot, including concurrent claims.
     identity = 'github-actions[bot]'
@@ -254,7 +306,7 @@ def push_claim(version, base, number, ref):
     result = subprocess.run(['git', 'push', '--porcelain', 'origin', value + ':' + ref],
                             env=env, capture_output=True, text=True, timeout=120)
     if result.returncode:
-        raise ValueError('claim rejected or uncertain; do not retry this write')
+        raise ProbeDiagnostic('claim rejected or uncertain; do not retry this write')
     return any(line.startswith('*\t') and line.split('\t')[1].endswith(':' + ref)
                for line in result.stdout.splitlines())
 
@@ -269,24 +321,25 @@ def probe(event, version='', retry=False, claim=False):
     base = command('git', 'rev-parse', 'HEAD').strip()
     def decision(build, reason):
         return dict(build=build, version=version, base=base, reason=reason)
-    pinned = json.loads((ROOT / 'build.json').read_text())['default_version']
-    if not isinstance(pinned, str) or not re.fullmatch(VERSION, pinned):
-        raise ValueError('invalid manifest version')
+    with phase('manifest'):
+        pinned = json.loads((ROOT / 'build.json').read_text())['default_version']
+        if not isinstance(pinned, str) or not re.fullmatch(VERSION, pinned):
+            raise ValueError('invalid manifest version')
     if event == 'push':
         version = pinned
         if complete_release(public_latest(), version, base, push=True):
             return decision(False, 'published-inputs-unchanged')
         return decision(True, 'packaging-push')
     if version:
-        release = api(f'repos/openai/codex/releases/tags/rust-v{version}')
+        release = api(f'repos/openai/codex/releases/tags/rust-v{version}', 'upstream release metadata')
         if not published(release) or release.get('tag_name') != 'rust-v' + version:
-            raise ValueError('requested upstream release is not published stable')
+            raise ProbeDiagnostic('requested upstream release is not published stable')
     else:
         versions = [match[1] for release in discover_releases()
                     if published(release) and isinstance(release.get('tag_name'), str)
                     and (match := STABLE.fullmatch(release['tag_name']))]
         if not versions:
-            raise ValueError('no published stable upstream release')
+            raise ProbeDiagnostic('no published stable upstream release')
         numeric = lambda value: tuple(map(int, value.split('.')))
         version = max(versions, key=numeric)
         if numeric(version) < numeric(pinned):
@@ -298,15 +351,16 @@ def probe(event, version='', retry=False, claim=False):
     for release in releases(REPOSITORY):
         if not published(release):
             continue
-        match = PUBLISHED.fullmatch(release.get('tag_name', ''))
+        with phase('patched release fields'):
+            match = PUBLISHED.fullmatch(release.get('tag_name', ''))
         if not match or match[1] != version:
             continue
         if version != pinned:
             return decision(False, 'already-published')
         if not latest_checked:
-            latest = api(f'repos/{REPOSITORY}/releases/latest')
+            latest = api(f'repos/{REPOSITORY}/releases/latest', 'patched Latest')
             if not published(latest) or not isinstance(latest.get('tag_name'), str):
-                raise ValueError('invalid Latest release')
+                raise ProbeDiagnostic('invalid Latest release')
             if complete_release(latest, version, base):
                 return decision(False, 'already-published')
             latest_checked = True
@@ -353,8 +407,14 @@ def main():
         result = probe(args.event, args.version, args.retry, args.claim)
         print(json.dumps(result, sort_keys=True))
         if args.output:
-            with args.output.open('a') as output:
+            with phase('job output'), args.output.open('a') as output:
                 output.write(f'build={str(result["build"]).lower()}\nversion={result["version"]}\nbase={result["base"]}\n')
+    except PushMetadataError as error:
+        print(f'public Latest: {error}; no build authorized', file=sys.stderr)
+        return 1
+    except ProbeDiagnostic as error:
+        print(f'{error}; no build authorized', file=sys.stderr)
+        return 1
     except LatestConflict as conflict:
         print(conflict, file=sys.stderr)
         return 1
