@@ -1,4 +1,6 @@
 name: Check
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('Check PR #{0} on {1}@{2}', github.event.number, github.base_ref, github.event.pull_request.base.sha) || format('Check {0}', github.ref_name) }}
 
 on:
   push:
@@ -10,6 +12,8 @@ permissions:
 
 jobs:
   check:
+    outputs:
+      evidence: ${{ steps.history.outputs.evidence }}
     runs-on: ubuntu-24.04
     steps:
       - &checkout
@@ -17,6 +21,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Look for compiled checks on identical build inputs
+        id: history
+        if: github.event_name == 'pull_request' && github.repository == 'xunzhou/codex-nix' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git show "$BASE_SHA:scripts/pr-evidence.py" > "$RUNNER_TEMP/evidence.py"; then
+            python3 -I "$RUNNER_TEMP/evidence.py" "$BASE_SHA" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install Nix
         uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
@@ -38,6 +52,10 @@ jobs:
           python3 tests/export-native.py
           python3 tests/release-workflow.py
           python3 tests/pr-release.py
+          python3 tests/pr-evidence.py
+          python3 tests/alpha-check.py
+          nix shell --inputs-from . nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc nixpkgs#cargo-nextest --command python3 tests/feature.py
+          python3 tests/dots.py
           python3 tests/maintain.py
           python3 tests/update-probe.py
           python3 tests/route-release.py
@@ -60,6 +78,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - *checkout
+
+      - &evidence
+        name: Report verified compiled checks
+        if: needs.check.outputs.evidence != ''
+        env:
+          RUN_ID: ${{ needs.check.outputs.evidence }}
+        run: echo "Unchanged build inputs. Verified both compiled jobs in https://github.com/xunzhou/codex-nix/actions/runs/$RUN_ID" >> "$GITHUB_STEP_SUMMARY"
 
       - &pr-nix
         name: Install Nix
@@ -90,7 +115,7 @@ jobs:
           echo 'Patch-level update. PR tests run here. Release compilation and portability checks run on main before publication.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Reclaim disk space for Codex build
-        if: steps.plan.outputs.defer != 'true'
+        if: steps.plan.outputs.defer != 'true' && needs.check.outputs.evidence == ''
         shell: bash
         run: &pr-disk |
           set -euo pipefail
@@ -100,21 +125,21 @@ jobs:
             bash scripts/reclaim-runner-disk.sh
 
       - name: Install runtime isolation tool
-        if: steps.plan.outputs.defer != 'true'
+        if: steps.plan.outputs.defer != 'true' && needs.check.outputs.evidence == ''
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
 
       - name: Add memory headroom for optimized Rust tests
-        if: steps.plan.outputs.defer != 'true'
+        if: steps.plan.outputs.defer != 'true' && needs.check.outputs.evidence == ''
         run: bash scripts/setup-build-swap.sh
 
       - name: Cache release dependencies
-        if: steps.plan.outputs.defer != 'true'
+        if: steps.plan.outputs.defer != 'true' && needs.check.outputs.evidence == ''
         uses: ./.github/actions/cargo-dependency-cache
         with:
           attribute: releaseDeps
 
       - name: Build and smoke-test release binaries
-        if: steps.plan.outputs.defer != 'true'
+        if: steps.plan.outputs.defer != 'true' && needs.check.outputs.evidence == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -134,13 +159,16 @@ jobs:
     steps:
       - *checkout
 
+      - *evidence
       - *pr-nix
 
       - name: Reclaim disk space for Codex build
+        if: needs.check.outputs.evidence == ''
         shell: bash
         run: *pr-disk
 
       - name: Add memory headroom for optimized Rust tests
+        if: needs.check.outputs.evidence == ''
         run: bash scripts/setup-build-swap.sh
 
       - name: Validate rendered nextest flags
@@ -150,9 +178,11 @@ jobs:
         run: nix shell --inputs-from . nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc --command python3 tests/cargo-dependency-cache.py
 
       - name: Cache test dependencies
+        if: needs.check.outputs.evidence == ''
         uses: ./.github/actions/cargo-dependency-cache
         with:
           attribute: testDeps
 
       - name: Run patched workspace tests
+        if: needs.check.outputs.evidence == ''
         run: nix --extra-system-features codex-artifact-publisher build -L .#codex.prTests

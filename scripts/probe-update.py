@@ -25,6 +25,10 @@ ROOT = Path(__file__).resolve().parent.parent
 NON_PACKAGING_FILES = ('README.md', 'AGENTS.md', 'PATCHES.md', '.github/workflows/check.yml',
                        'scripts/probe-update.py', 'scripts/route-release.py',
                        'scripts/maintain.py', 'tests/maintain.py',
+                       'scripts/dots.py', 'scripts/release_listing.py', 'tests/dots.py',
+                       'scripts/alpha-check.py', 'tests/alpha-check.py', 'ALPHA.md',
+                       'scripts/feature.py', 'tests/feature.py', 'FEATURES.md', 'justfile',
+                       'scripts/pr-evidence.py', 'tests/pr-evidence.py', 'DOTS.md',
                        'tests/update-probe.py', 'tests/route-release.py')
 # Rechecking a publication script on push can leave the existing Nix tag in
 # place. Scheduled recovery compares only Nix inputs and the native recipe
@@ -83,11 +87,27 @@ def api(path, label, attempts=3):
             status = re.search(r'\bHTTP ([1-5][0-9]{2})\b', result.stderr)
             detail = 'HTTP ' + status[1] if status else 'command failed'
             # Only known transient GET failures may retry or use smaller pages.
-            if not re.search(r'HTTP (?:500|502|503|504)\b', result.stderr):
+            cancelled = re.fullmatch(
+                r'stream error: stream ID [0-9]+; CANCEL; received from peer',
+                result.stderr.strip())
+            if cancelled:
+                detail = 'peer cancellation'
+            if not cancelled and not re.search(r'HTTP (?:500|502|503|504)\b', result.stderr):
                 raise ProbeDiagnostic(f'{label}: {detail}')
             if attempt == attempts - 1:
                 raise TransientMetadataError(f'{label}: {detail}')
         time.sleep(attempt + 1)
+
+
+def discover_releases():
+    if os.environ.get('CODEX_COMPACT_RELEASES') == '1':
+        with phase('upstream GraphQL release list'):
+            from release_listing import Interrupted, listing
+            try:
+                return listing()
+            except Interrupted:
+                print('Compact listing interrupted, using REST', file=sys.stderr)
+    return upstream_releases()
 
 
 def upstream_releases():
@@ -315,7 +335,7 @@ def probe(event, version='', retry=False, claim=False):
         if not published(release) or release.get('tag_name') != 'rust-v' + version:
             raise ProbeDiagnostic('requested upstream release is not published stable')
     else:
-        versions = [match[1] for release in upstream_releases()
+        versions = [match[1] for release in discover_releases()
                     if published(release) and isinstance(release.get('tag_name'), str)
                     and (match := STABLE.fullmatch(release['tag_name']))]
         if not versions:

@@ -28,7 +28,7 @@ class ProbeTests(unittest.TestCase):
         self.repo = self.root / 'repo'
         self.origin = self.root / 'origin.git'
         self.repo.mkdir()
-        for path in ('scripts/probe-update.py', 'scripts/publication_gate.py', '.githooks/pre-push', 'build.json'):
+        for path in ('scripts/probe-update.py', 'scripts/release_listing.py', 'scripts/publication_gate.py', '.githooks/pre-push', 'build.json'):
             target = self.repo / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / path, target)
@@ -42,14 +42,19 @@ class ProbeTests(unittest.TestCase):
         gh.write_text('''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
-assert sys.argv[1:4] == ['api', '--method', 'GET'], 'unexpected API write'
+if sys.argv[1:4] == ['api', 'graphql', '-f'] and sys.argv[4].startswith('query=query {'):
+    path = 'graphql'
+else:
+    assert sys.argv[1:4] == ['api', '--method', 'GET'], 'unexpected API write'
+    path = sys.argv[4]
 fixtures = json.loads(Path(os.environ['PROBE_FIXTURE']).read_text())
-path = sys.argv[4]
 with Path(os.environ['PROBE_CALLS']).open('a') as stream:
     stream.write(path + '\\n')
 if path not in fixtures:
     sys.exit(1)
 value = fixtures[path]
+if isinstance(value, dict) and '__stderr' in value:
+    sys.exit(value['__stderr'])
 if isinstance(value, dict) and '__raw' in value:
     print(value['__raw'])
     sys.exit(0)
@@ -459,6 +464,46 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
         self.assertEqual(len(calls), 22)  # one large failure, twenty pages, downstream
         self.assertNotIn('repos/openai/codex/releases?per_page=5&page=21', calls)
 
+    def test_peer_cancel_uses_small_pages(self):
+        endpoint = 'repos/openai/codex/releases?per_page=100'
+        page = 'repos/openai/codex/releases?per_page=5&page=1'
+        self.fixtures[endpoint] = {'__stderr': 'stream error: stream ID 1; CANCEL; received from peer'}
+        self.fixtures[page] = [release('rust-v0.173.0')]
+        self.save()
+        self.assertEqual(self.run_probe('--event', 'schedule')['version'], '0.173.0')
+        self.assertEqual((self.root / 'calls').read_text().splitlines()[:2], [endpoint, page])
+
+    def test_compact_schedule_uses_three_reads(self):
+        self.published_pin()
+        self.env['CODEX_COMPACT_RELEASES'] = '1'
+        self.fixtures['graphql'] = {'data': {'repository': {'releases': {'totalCount': 1, 'nodes': [
+            {'tagName': 'rust-v0.172.0', 'isDraft': False, 'isPrerelease': False}]}}}}
+        self.save()
+        self.assertEqual(self.run_probe('--event', 'schedule')['reason'], 'already-published')
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), [
+            'graphql', 'repos/xunzhou/codex-nix/releases?per_page=100&page=1',
+            'repos/xunzhou/codex-nix/releases/latest'])
+
+    def test_compact_partial_response_stops_without_claim(self):
+        self.env['CODEX_COMPACT_RELEASES'] = '1'
+        self.fixtures['graphql'] = {'errors': ['private'], 'data': {}}
+        self.save()
+        result = self.run_probe('--event', 'schedule', '--claim', success=False)
+        self.assertEqual(result.stderr.strip(), 'upstream GraphQL release list: invalid data or operation failed; no build authorized')
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['graphql'])
+
+    def test_repeated_peer_cancel_stops_at_page_retry_limit(self):
+        endpoint = 'repos/openai/codex/releases?per_page=100'
+        page = 'repos/openai/codex/releases?per_page=5&page=1'
+        error = {'__stderr': 'stream error: stream ID 17; CANCEL; received from peer'}
+        self.fixtures.update({endpoint: error, page: error})
+        self.save()
+        result = self.run_probe('--event', 'schedule', '--claim', success=False)
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), [endpoint, page, page, page])
+        self.assertEqual(result.stderr.strip(), 'upstream fallback page 1: peer cancellation; no build authorized')
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(len(self.git('ls-remote', '--refs', 'origin').splitlines()), 1)
+
     def test_incomplete_fallback_does_not_claim_from_earlier_page(self):
         self.fixtures['repos/openai/codex/releases?per_page=100'] = {'__http_error': 504, 'then': []}
         self.fixtures['repos/openai/codex/releases?per_page=5&page=1'] = [release('rust-v0.173.0')] * 5
@@ -469,7 +514,7 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
 
     def test_bad_metadata_and_denial_never_fall_back(self):
         endpoint = 'repos/openai/codex/releases?per_page=100'
-        for value in ({}, None, 'wrong', [release('rust-v0.173.0')] * 101,
+        for value in ({'__stderr': 'HTTP 403: stream error: stream ID 1; CANCEL; received from peer'}, {}, None, 'wrong', [release('rust-v0.173.0')] * 101,
                       {'__http_error': 403, 'then': []}):
             self.fixtures[endpoint] = value
             self.save()
