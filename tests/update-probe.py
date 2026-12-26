@@ -50,6 +50,8 @@ with Path(os.environ['PROBE_CALLS']).open('a') as stream:
 if path not in fixtures:
     sys.exit(1)
 value = fixtures[path]
+if isinstance(value, dict) and '__stderr' in value:
+    sys.exit(value['__stderr'])
 if isinstance(value, dict) and '__http_error' in value:
     print('HTTP ' + str(value['__http_error']), file=sys.stderr)
     fixtures[path] = value['then']
@@ -426,6 +428,15 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
         self.assertEqual(len(calls), 22)  # one large failure, twenty pages, downstream
         self.assertNotIn('repos/openai/codex/releases?per_page=5&page=21', calls)
 
+    def test_peer_cancel_uses_small_pages(self):
+        endpoint = 'repos/openai/codex/releases?per_page=100'
+        page = 'repos/openai/codex/releases?per_page=5&page=1'
+        self.fixtures[endpoint] = {'__stderr': 'stream error: stream ID 1; CANCEL; received from peer'}
+        self.fixtures[page] = [release('rust-v0.173.0')]
+        self.save()
+        self.assertEqual(self.run_probe('--event', 'schedule')['version'], '0.173.0')
+        self.assertEqual((self.root / 'calls').read_text().splitlines()[:2], [endpoint, page])
+
     def test_incomplete_fallback_does_not_claim_from_earlier_page(self):
         self.fixtures['repos/openai/codex/releases?per_page=100'] = {'__http_error': 504, 'then': []}
         self.fixtures['repos/openai/codex/releases?per_page=5&page=1'] = [release('rust-v0.173.0')] * 5
@@ -437,6 +448,7 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
     def test_bad_metadata_and_denial_never_fall_back(self):
         endpoint = 'repos/openai/codex/releases?per_page=100'
         for value in ({}, None, 'wrong', [release('rust-v0.173.0')] * 101,
+                      {'__stderr': 'HTTP 403: stream error: stream ID 1; CANCEL; received from peer'},
                       {'__http_error': 403, 'then': []}):
             self.fixtures[endpoint] = value
             self.save()
