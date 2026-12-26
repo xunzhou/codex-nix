@@ -259,6 +259,93 @@ def push_claim(version, base, number, ref):
                for line in result.stdout.splitlines())
 
 
+# The release target is immutable even when a new main push re-verifies it.
+# Only credit the last first-parent packaging change, never a probe-only run.
+VERIFICATION_STEPS = {
+    'prepare': ('Prepare candidate without publishing it',),
+    'Build static ARM64 Linux tarball': ('Build and verify static binaries',),
+    'Build once and prepare both release formats': (
+        'Import verified build artifacts', 'Run ./.github/actions/build-release'),
+    'Publish combined release': ('Publish or verify artifacts and refresh GitHub Latest',),
+    'Verify fresh release import / install-smoke': ('Import and validate the expected release output',),
+    **{'Verify public native download on ' + runner:
+       ('Download, verify, and smoke-test the published release',)
+       for runner in ('ubuntu-24.04', 'ubuntu-24.04-arm')},
+}
+
+
+def public_evidence(path):
+    return json.loads(command('curl', '--disable', '--silent', '--show-error', '--fail',
+                              '--proto', '=https', '--connect-timeout', '5', '--max-time', '20',
+                              f'https://api.github.com/repos/{REPOSITORY}/{path}'))
+
+
+def verified_attempt(run, sha, release):
+    number, attempt = run['id'], run['run_attempt']
+    if (type(number) is not int or number <= 0 or type(attempt) is not int or attempt <= 0
+            or run['repository']['full_name'] != REPOSITORY or run['head_branch'] != 'main'
+            or run['event'] != 'push' or run['path'] != '.github/workflows/update.yml'
+            or run['head_sha'] != sha or run['status'] != 'completed' or run['conclusion'] != 'success'):
+        return False
+    result = public_evidence(f'actions/runs/{number}/attempts/{attempt}/jobs?per_page=100')
+    jobs = result['jobs']
+    if len(jobs) != result['total_count']:
+        return False
+    for name, steps in VERIFICATION_STEPS.items():
+        matches = [j for j in jobs if j['name'] == name]
+        if len(matches) != 1:
+            return False
+        job = matches[0]
+        if (job['run_id'] != number or job['run_attempt'] != attempt or job['head_sha'] != sha
+                or job['status'] != 'completed' or job['conclusion'] != 'success'
+                or sum(s['status'] == 'completed' and s['conclusion'] == 'success'
+                       for s in job['steps'] if s['name'] in steps) != 1):
+            return False
+        if name == 'Publish combined release':
+            # Reject later edits, reuploads and replacements. Only reuse a
+            # pre-existing inventory, not one assembled during this job.
+            start = datetime.fromisoformat(job['started_at'])
+            if any(datetime.fromisoformat(t) >= start for t in
+                   [release['published_at'], release['updated_at'],
+                    *(a['updated_at'] for a in release['assets'])]):
+                return False
+    return True
+
+
+def reverified_push(release, version, base):
+    if not complete_release(release, version, base):
+        return False
+    paths = ['.', *(':(top,exclude,literal)' + path for path in NON_PACKAGING_FILES)]
+    sha = command('git', 'log', '-1', '--first-parent', '--format=%H', base, '--', *paths).strip()
+    if sha == base or not re.fullmatch('[a-f0-9]{40}', sha):
+        return False
+    if command('git', 'diff', '--no-renames', '--ignore-submodules=none', '--name-only',
+               '-z', sha, base, '--', *paths):
+        return False
+    if command('git', 'merge-base', release['target_commitish'], sha).strip() != release['target_commitish']:
+        return False
+    try:
+        runs = public_evidence('actions/workflows/update.yml/runs?event=push&branch=main&head_sha=' + sha)
+        if runs['total_count'] != 1 or len(runs['workflow_runs']) != 1:
+            return False
+        if not verified_attempt(runs['workflow_runs'][0], sha, release):
+            return False
+        # The publisher selects a bundle by version and derivation. Without
+        # authenticated logs, ambiguous same-version revisions cannot be credited.
+        candidates = []
+        for page in range(1, 6):
+            batch = public_evidence(f'releases?per_page=100&page={page}')
+            if not isinstance(batch, list) or len(batch) > 100:
+                return False
+            candidates.extend(r for r in batch if published(r)
+                              and r['tag_name'].startswith('bundle-codex-v' + version + '-'))
+            if len(batch) < 100:
+                return candidates == [release]
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        print('Cannot verify earlier packaging push, retaining build', file=sys.stderr)
+    return False
+
+
 def probe(event, version='', retry=False, claim=False):
     if event != 'workflow_dispatch' and (version or retry):
         raise ValueError('version and retry require a manual dispatch')
@@ -274,8 +361,11 @@ def probe(event, version='', retry=False, claim=False):
         raise ValueError('invalid manifest version')
     if event == 'push':
         version = pinned
-        if complete_release(public_latest(), version, base, push=True):
+        latest = public_latest()
+        if complete_release(latest, version, base, push=True):
             return decision(False, 'published-inputs-unchanged')
+        if reverified_push(latest, version, base):
+            return decision(False, 'packaging-push-verified')
         return decision(True, 'packaging-push')
     if version:
         release = api(f'repos/openai/codex/releases/tags/rust-v{version}')

@@ -176,10 +176,16 @@ print(json.dumps(value))
         self.env['PUSH_GETS'] = str(self.root / 'push-gets')
         curl = self.bin / 'curl'
         curl.write_text('''#!/usr/bin/env python3
-import os, sys
+import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 urls = [arg for arg in args if arg.startswith('https://')]
+assert not any(os.getenv(key) for key in ('GH_TOKEN', 'GITHUB_TOKEN'))
+if 'EVIDENCE' in os.environ and not urls[0].endswith('/releases/latest'):
+    assert args[0] == '--disable' and '--fail' in args
+    path = urls[0].removeprefix('https://api.github.com/repos/xunzhou/codex-nix/')
+    print(json.dumps(json.loads(os.environ['EVIDENCE'])[path]))
+    sys.exit()
 assert urls == ['https://api.github.com/repos/xunzhou/codex-nix/releases/latest']
 assert args[0] == '--disable'
 assert all(arg in ('--disable', '--silent', '--show-error', '--proto', '--connect-timeout',
@@ -220,6 +226,56 @@ print(os.environ['PUSH_HTTP_STATUS'], end='')
         self.assertEqual(len(gets.read_text().splitlines()), 1)
         self.assertFalse((self.root / 'calls').exists(), 'push invoked authenticated gh API')
         self.assertEqual(self.git('ls-remote', '--refs', 'origin'), refs)
+
+    def test_reverified_packaging_push(self):
+        self.push_fixture()
+        self.commit_push_change('.github/workflows/update.yml', '.github/actions/cargo-dependency-cache/action.yml')
+        sha = self.git('rev-parse', 'HEAD').strip()
+        self.commit_push_change('scripts/probe-update.py', 'tests/update-probe.py')
+        self.complete['updated_at'] = self.complete['published_at']
+        for asset in self.complete['assets']:
+            asset['updated_at'] = self.complete['published_at']
+        run = dict(id=250, run_attempt=2, repository=dict(full_name='xunzhou/codex-nix'),
+                   head_branch='main', head_sha=sha, path='.github/workflows/update.yml',
+                   event='push', status='completed', conclusion='success')
+        required = runpy.run_path(str(ROOT / 'scripts/probe-update.py'))['VERIFICATION_STEPS']
+        passed = dict(status='completed', conclusion='success')
+        jobs = [dict(name=name, run_id=250, run_attempt=2, head_sha=sha, **passed,
+                     started_at='2026-01-02T00:00:00Z', steps=[dict(name=steps[0], **passed)])
+                for name, steps in required.items()]
+
+        def check(build, *, candidate=run, results=jobs, releases=None):
+            replies = {
+                'actions/workflows/update.yml/runs?event=push&branch=main&head_sha=' + sha:
+                    dict(total_count=1, workflow_runs=[candidate]),
+                'actions/runs/250/attempts/2/jobs?per_page=100':
+                    dict(total_count=len(results), jobs=results),
+                'releases?per_page=100&page=1': releases or [self.complete],
+            }
+            self.env['EVIDENCE'] = json.dumps(replies)
+            self.check_push(build=build)
+
+        check(False)
+        check(True, results=[])
+        for i in range(len(jobs)):
+            with self.subTest(job=jobs[i]['name']):
+                check(True, results=jobs[:i] + jobs[i+1:])
+        check(True, results=jobs + jobs[:1])
+        check(True, results=[dict(jobs[0], run_attempt=1)] + jobs[1:])
+        check(True, results=[dict(jobs[0], steps=[])] + jobs[1:])
+        for change in (dict(head_sha='0' * 40), dict(event='pull_request'), dict(status='in_progress'),
+                       dict(conclusion='failure'), dict(head_branch='topic')):
+            check(True, candidate=dict(run, **change))
+        check(True, releases=[self.complete, dict(self.complete, tag_name=self.complete['tag_name'][:-1]+'c')])
+        self.complete['assets'][0]['updated_at'] = '2026-01-03T00:00:00Z'
+        check(True)
+        self.complete['assets'][0]['updated_at'] = self.complete['published_at']
+        self.commit_push_change('scripts/publish-release.py')
+        check(True)
+        self.commit_push_change('scripts/route-release.py')
+        check(True)
+        self.commit_push_change('package.nix')
+        check(True)
 
     def test_published_route_only_push_skips_without_claim(self):
         self.push_fixture()

@@ -49,3 +49,22 @@ PR with matching build inputs, exact parents, workflow identity and both
 successful compile steps. It checks at most four first-parent merges. The
 current PR still runs the shell suites and both required jobs. Missing or
 ambiguous evidence selects full checks. No PR binary is promoted.
+
+## Interrupted builds and reused releases
+
+Read the public route summary on the failed attempt. A runner shutdown
+during validation with compilation skipped can qualify for a failed-jobs
+retry. The summary describes the private dispatches observable at that time.
+Before retrying once, confirm that the failed attempt is still current and
+terminal and that no successor or competing release is active. Treat
+`retry=review`, missing evidence and ambiguous writes as unresolved.
+A later successful attempt supersedes the interruption.
+
+When the publisher verifies an existing bundle, its original target stays
+in place. Preview push admission from a clean prospective main tree with
+`python3 scripts/probe-update.py --event push`. A
+`packaging-push-verified` decision credits a successful main push at the last
+packaging change, including both builds, publication and all three install
+checks. The public inventory must still be complete, unchanged since before
+publication verification, and unique for that version. Missing proof retains
+the build. This decision does not authorize a merge or replace a release audit.
