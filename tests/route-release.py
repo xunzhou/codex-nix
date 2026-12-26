@@ -88,7 +88,7 @@ class RoutingTests(unittest.TestCase):
             with patch.dict(route.os.environ, env, clear=True), patch.object(route, 'Actions', return_value=api), \
                     patch.object(route, 'monitor', side_effect=observed):
                 if error:
-                    with self.assertRaises(error):
+                    with self.assertRaises(error), redirect_stdout(StringIO()):
                         route.main('select')
                     self.assertFalse(output.exists())
                 else:
@@ -138,6 +138,52 @@ class RoutingTests(unittest.TestCase):
         for change in ({'run_id': 13}, {'run_attempt': 2}):
             self.run_selection([{'jobs': [dict(failed, **change)]}], runs=[run(conclusion='failure')],
                                error=route.Indeterminate)
+
+    def test_cancelled_validation_emits_sanitized_advice_only_for_verified_idle_child(self):
+        api = Mock()
+        terminal = run(conclusion='cancelled', created_at='2026-12-26T07:00:03Z')
+        steps = [dict(name=name, status='completed', conclusion=status) for name, status in (
+            ('Verify trusted base', 'success'), ('Restore candidate', 'success'),
+            ('Build candidate', 'cancelled'), ('private-worker-name', 'skipped'))]
+        child = job(steps=steps, conclusion='cancelled')
+        idle = dict(total_count=1, workflow_runs=[terminal])
+        successor = run(status='in_progress', run_attempt=2)
+        for listing, interrupted, eligible in (
+                (idle, True, True), (idle, False, False), (route.Unavailable(), True, False),
+                (dict(total_count=2, workflow_runs=[terminal]), True, False),
+                (dict(total_count=1, workflow_runs=[successor]), True, False),
+                (dict(total_count=2, workflow_runs=[terminal, successor]), True, False)):
+            api.request.side_effect = [terminal, listing]
+            api.validation_interrupted.return_value = interrupted
+            with self.assertRaises(route.IntegrityError) as error:
+                route.completed_result(api, 12, terminal['display_title'], child)
+            receipt = str(error.exception)
+            self.assertIn('terminal=cancelled first_step=build hosted_recovery=no', receipt)
+            self.assertEqual('retry=failed-jobs' in receipt, eligible)
+            self.assertNotIn('private-worker-name', receipt)
+            self.assertNotIn(str(child['id']), receipt)
+        api.request.side_effect = [successor]
+        with self.assertRaises(route.Indeterminate):
+            route.completed_result(api, 12, terminal['display_title'], child)
+
+    def test_shutdown_markers_must_be_complete_ordered_and_unique(self):
+        api = route.Actions('example/builder', 'private-token')
+        markers = [
+            b'##[start-action display=Run validation suites;id=__self.__run]',
+            b'##[error]The runner has received a shutdown signal.',
+            b'##[end-action id=__self.__run;outcome=cancelled;conclusion=cancelled;',
+            b'##[start-action display=Build, test, and prepare both release formats;id=__self.__run_4]',
+            b'##[end-action id=__self.__run_4;outcome=skipped;conclusion=skipped;',
+        ]
+        with patch.object(route.subprocess, 'run') as curl:
+            for lines, expected in ((markers, True), (markers[:-1], False), (markers[::-1], False),
+                                    (markers + [markers[0]], False)):
+                curl.return_value = Mock(returncode=0, stdout=b'\n'.join(
+                    b'2026-12-26T07:00:15.123Z ' + line for line in lines))
+                self.assertEqual(api.validation_interrupted(55), expected)
+                self.assertNotIn('private-token', str(curl.call_args.args))
+            curl.return_value.returncode = 22
+            self.assertFalse(api.validation_interrupted(55))
 
     def test_ambiguous_dispatch_never_emits_hosted_selection(self):
         for response in (route.Unavailable(), {}, [], {'workflow_run_id': False}, {'workflow_run_id': 0}):

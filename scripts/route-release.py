@@ -98,6 +98,31 @@ class Actions:
         except Unavailable:
             print('::warning::Could not confirm build cancellation. Its outputs are excluded.')
 
+    def validation_interrupted(self, job_id):
+        # GitHub folds composite steps into a single job step. Never print
+        # private log data or forward authorization to the signed log host.
+        result = subprocess.run([
+            'curl', '--disable', '--silent', '--fail', '--location', '--proto', '=https',
+            '--max-time', '20', '--max-filesize', '4194304', '--header', '@-',
+            f'{self.root}/actions/jobs/{job_id}/logs'],
+            input=('Authorization: ' + self.headers['Authorization'] + '\n').encode(),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            return False
+        markers = (
+            b'##[start-action display=Run validation suites;id=__self.__run]',
+            b'##[error]The runner has received a shutdown signal.',
+            b'##[end-action id=__self.__run;outcome=cancelled;conclusion=cancelled;',
+            b'##[start-action display=Build, test, and prepare both release formats;id=__self.__run_4]',
+            b'##[end-action id=__self.__run_4;outcome=skipped;conclusion=skipped;',
+        )
+        log = result.stdout
+        return (all(log.count(marker) == 1 for marker in markers)
+                and all(re.search(rb'(?m)^\d{4}-[0-9T:.Z-]+ ' + re.escape(marker), log)
+                        for marker in markers)
+                and sorted(markers, key=log.index) == list(markers)
+                and log.count(b'##[end-action id=__self.__run_4;') == 1)
+
     def download(self, artifact_id, destination):
         # curl drops authorization when redirected to GitHub's signed storage URL.
         result = subprocess.run([
@@ -135,10 +160,44 @@ def recoverable_failure(job):
                for name, conclusion in expected.items())
 
 
+def failure_receipt(api, run, job):
+    """Diagnostic only. A retry requires a fresh check of public run activity."""
+    failed = [step['name'] for step in job['steps']
+              if step.get('conclusion') not in ('success', 'skipped')]
+    phases = {'Checkout candidate source': 'checkout', 'Verify trusted base': 'verify-base',
+              'Download candidate': 'download', 'Restore candidate': 'restore',
+              'Build candidate': 'build'}
+    phase = phases.get(failed[0], 'unknown') if failed else 'unknown'
+    evidence = f"terminal={job['conclusion']} first_step={phase} hosted_recovery=no"
+    if (job['conclusion'] != 'cancelled' or failed != ['Build candidate']
+            or any(step.get('status') != 'completed' for step in job['steps'])
+            or any([step.get('conclusion') for step in job['steps'] if step['name'] == name] != [status]
+                   for name, status in [('Verify trusted base', 'success'), ('Restore candidate', 'success'),
+                                        ('Build candidate', 'cancelled')])
+            or type(job.get('id')) is not int or job['id'] <= 0):
+        return evidence + ' retry=review'
+    try:
+        if api.validation_interrupted(job['id']) is not True:
+            return evidence + ' compilation=unknown retry=review'
+        evidence += ' cause=runner-shutdown phase=validation compilation=skipped'
+        # A second dispatch is a distinct run. Require a complete snapshot
+        # since this dispatch and reject even a completed successor.
+        created = run.get('created_at')
+        if not isinstance(created, str) or not re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', created):
+            return evidence + ' successor=unknown retry=review'
+        listing = api.request('/actions/workflows/release-build.yml/runs?created=%3E%3D' + created)
+        entries = listing.get('workflow_runs') if isinstance(listing, dict) else None
+        if (isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict)
+                and type(listing.get('total_count')) is int and listing['total_count'] == 1
+                and all(type(entries[0].get(key)) is type(run[key]) and entries[0][key] == run[key]
+                        for key in ('id', 'run_attempt', 'status', 'conclusion', 'display_title', 'created_at'))):
+            return evidence + ' successor=none retry=failed-jobs-after-public-idle-check'
+    except (Unavailable, OSError):
+        pass
+    return evidence + ' successor=unverified retry=review'
+
+
 def completed_result(api, run_id, title, job):
-    if job['conclusion'] != 'success':
-        if job['conclusion'] != 'failure' or not recoverable_failure(job):
-            raise IntegrityError('Build ended without a recoverable result.')
     # The job endpoint is pinned to attempt 1. Also check the current run: an
     # operator may have already started another attempt of that same run.
     run = api.request(f'/actions/runs/{run_id}')
@@ -153,6 +212,8 @@ def completed_result(api, run_id, title, job):
         raise Indeterminate('Build completion could not be verified.')
     if job['conclusion'] == 'success':
         return run_id, 'Selected build completed. Artifact verification follows.'
+    if job['conclusion'] != 'failure' or not recoverable_failure(job):
+        raise IntegrityError('Build ended without a recoverable result. ' + failure_receipt(api, run, job))
     if any(step['name'] == 'Checkout candidate source' and step['conclusion'] == 'failure'
            for step in job['steps']):
         return 0, 'Candidate checkout failed before compilation.'
@@ -312,6 +373,10 @@ def report_route(env, run_id, reason):
                 message += (f' Repeated hosted routing (also public run {previous[1]}).'
                             ' Check runner availability and recent build failures.')
     print(f'::{level}::{message}')
+    write_summary(env, message)
+
+
+def write_summary(env, message):
     if env.get('GITHUB_STEP_SUMMARY'):
         try:
             with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
@@ -333,6 +398,14 @@ def main(mode):
                 run_id, reason = select(api, inputs)
             except Unavailable:
                 reason = 'Build service unavailable before dispatch.'
+            except IntegrityError as error:
+                # Only fixed, sanitized diagnostics from the selector.
+                message = str(error)
+                if isinstance(error, Indeterminate):
+                    message += ' state=unverified retry=review'
+                print(f'::error::{message}')
+                write_summary(env, message)
+                raise
         with open(env['GITHUB_OUTPUT'], 'a') as output:
             print(f'run_id={run_id}', file=output)
         report_route(env, run_id, reason)
