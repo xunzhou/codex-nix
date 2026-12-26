@@ -1,0 +1,34 @@
+name: Alpha compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Upstream alpha version without rust-v
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alpha-compatibility
+  cancel-in-progress: false
+
+jobs:
+  replay:
+    if: github.repository == 'xunzhou/codex-nix' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Replay reviewed patches and compare pinned crates
+        env:
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          echo '~~~json' >> "$GITHUB_STEP_SUMMARY"
+          trap 'echo "~~~" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          python3 scripts/alpha-check.py "$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
