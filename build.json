@@ -251,6 +251,7 @@
         "0.179.0/draft-stash.patch",
         "0.180.0/relevant-details.patch",
         "0.180.0/model-options.patch",
+        "0.180.0/wezterm-sixel.patch",
         "0.178.0/build-identity.patch",
         "0.180.0/8a81e24ab0fc2744/tmux-html.patch"
       ],
