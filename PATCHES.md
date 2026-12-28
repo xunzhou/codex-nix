@@ -16,6 +16,7 @@ upstream moves the code. A clean replay alone cannot establish equivalence.
 | `relevant-details` | F6 cycles Compact, Relevant and Full from the configured initial view. Relevant retains failures, edits, approvals and the last successful non-exploration command with output. |
 | `model-options` | `/model previous` swaps the last two model and effort choices. `/model once` affects one regular prompt, supports cancellation and restores after completion or interruption. Steering does not consume it. |
 | `build-identity` | `-V` prints the base CLI version. `--version` adds `(codex-nix)`. Keep the upstream help text. `/status` reports the running local build and flags detected executable replacement on Linux. |
+| `tmux-html` | On Linux, plain HTML transcript clicks in a single local tmux client use the system `xdg-open` with a guarded file URL. Keep location links, other file types, remote or ambiguous sessions and failed handoffs on their original paths. |
 
 ## Port and retire
 

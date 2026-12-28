@@ -23,6 +23,22 @@ For a manual download, get the `codex-native-…-linux-x86_64.tar.gz` or `codex-
 ## Patches
 
 <details>
+<summary>Open HTML reports from tmux on Linux</summary>
+
+Click a local `.html` or `.htm` link in the transcript to open it with your
+desktop's HTML handler through the system `xdg-open`. Choose your browser
+as the default for HTML files.
+Use a line link such as `report.html#L12` or the Files chooser to read source.
+
+Codex checks that one client is attached to the active pane on the same
+graphical login. It reads session and display markers from the tmux client's
+process environment. Remote, shared or unverifiable sessions keep the sidebar,
+as do failed launches. The browser reopens the file by path, so only click
+reports you trust.
+
+</details>
+
+<details>
 <summary>Live terminal colors — refresh without restarting</summary>
 
 **Refresh**

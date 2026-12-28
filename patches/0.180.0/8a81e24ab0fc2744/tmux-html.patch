@@ -1,0 +1,371 @@
+diff --git a/codex-rs/tui/src/app/sidebar_document.rs b/codex-rs/tui/src/app/sidebar_document.rs
+index 9f3d0d2512c1e5d37d518b4bbf98f6863d64a63f..137d1b84b4a69214735c7d8ad8690752c422214b 100644
+--- a/codex-rs/tui/src/app/sidebar_document.rs
++++ b/codex-rs/tui/src/app/sidebar_document.rs
+@@ -758,13 +758,18 @@ impl App {
+         );
+     }
+ 
+-    fn can_open_on_desktop(&self, server: &AppServerSession, source: ThreadId) -> bool {
++    fn can_open_on_desktop(
++        &self,
++        server: &AppServerSession,
++        source: ThreadId,
++        action: crate::sidebar_file::Action,
++    ) -> bool {
+         !self.reconnect.offline
+             && self.pending_thread_switch_resets == 0
+             && !self.app_server_target.uses_remote_workspace()
+             && self.thread_backend_id(source) == Some(server.backend_id())
+             && crate::projectless::has_only_local_environments(&self.environment_manager)
+-            && server.can_use_local_desktop()
++            && server.can_use_desktop_for(action)
+     }
+ 
+     /// Only a click in a transcript can hand a file to the desktop. The Files
+@@ -788,7 +793,7 @@ impl App {
+         if let Some(action) = crate::sidebar_file::transcript_action(&link, images)
+             && let Some(cwd) = self.terminal_file_link_workspace(source)
+             && self.document_request_is_current(tui, server, focused_thread, source)
+-            && self.can_open_on_desktop(server, source)
++            && self.can_open_on_desktop(server, source, action)
+             && let Ok(path) = crate::app_server_session::fs::resolve_preview_path(&original, &cwd)
+         {
+             let request = desktop_request::DesktopRequest::start(
+diff --git a/codex-rs/tui/src/app/sidebar_document/desktop_request.rs b/codex-rs/tui/src/app/sidebar_document/desktop_request.rs
+index fdf6293f0d9bc2ea8874cc873581e876d15f74d0..e4dd0ae3e82b5f19687370dfbb53e916fede165f 100644
+--- a/codex-rs/tui/src/app/sidebar_document/desktop_request.rs
++++ b/codex-rs/tui/src/app/sidebar_document/desktop_request.rs
+@@ -52,6 +52,8 @@ impl DesktopRequest {
+         let worker = tui.desktop_worker.clone();
+         let frames = tui.frame_requester();
+         let fs = server.file_system();
++        #[cfg(target_os = "linux")]
++        let check_client = action == Action::OpenBrowser && !server.can_use_local_desktop();
+         tokio::spawn(async move {
+             let verify = async {
+                 if let Some(file) = preview {
+@@ -64,6 +66,12 @@ impl DesktopRequest {
+                 if !crate::app_server_session::fs::same_document_path(&resolved, &path) {
+                     return None;
+                 }
++                #[cfg(target_os = "linux")]
++                if check_client {
++                    tokio::task::spawn_blocking(crate::terminal_capabilities::local_html_client)
++                        .await
++                        .ok()??;
++                }
+                 LocalFile::inspect_transcript(&path, action).await
+             };
+             let resolved = tokio::select! {
+diff --git a/codex-rs/tui/src/app/sidebar_document/path_actions.rs b/codex-rs/tui/src/app/sidebar_document/path_actions.rs
+index e268b87dc4d55a76d31cdc6260dac8f40e887716..1c3cd67b6777e419d155d20d21590eb0aad588bd 100644
+--- a/codex-rs/tui/src/app/sidebar_document/path_actions.rs
++++ b/codex-rs/tui/src/app/sidebar_document/path_actions.rs
+@@ -134,7 +134,7 @@ impl App {
+                 let original = original_path.clone();
+                 if doc.path_actions.local_file != Some(file)
+                     || doc.path_actions.desktop.is_pending()
+-                    || !self.can_open_on_desktop(server, thread)
++                    || !self.can_open_on_desktop(server, thread, action)
+                 {
+                     return;
+                 }
+diff --git a/codex-rs/tui/src/app_server_session/fs.rs b/codex-rs/tui/src/app_server_session/fs.rs
+index 2e79f066eb3fc4e5cbcc5d5a7e19498de6f8918f..8efaf1896643e89e2a3164da0379ecac6a87f1c9 100644
+--- a/codex-rs/tui/src/app_server_session/fs.rs
++++ b/codex-rs/tui/src/app_server_session/fs.rs
+@@ -242,12 +242,22 @@ pub(crate) fn same_document_path(left: &PathUri, right: &PathUri) -> bool {
+ pub(crate) mod windows_preview;
+ 
+ impl AppServerSession {
+-    pub(crate) fn can_use_local_desktop(&self) -> bool {
++    fn same_desktop_host(&self) -> bool {
+         !self.uses_remote_workspace()
+-            && crate::terminal_capabilities::can_use_local_desktop()
+             && self.request_handle.platform_os() == Some(std::env::consts::OS)
+     }
+ 
++    pub(crate) fn can_use_local_desktop(&self) -> bool {
++        self.same_desktop_host() && crate::terminal_capabilities::can_use_local_desktop()
++    }
++
++    pub(crate) fn can_use_desktop_for(&self, action: crate::sidebar_file::Action) -> bool {
++        self.can_use_local_desktop()
++            || (action == crate::sidebar_file::Action::OpenBrowser
++                && self.same_desktop_host()
++                && crate::terminal_capabilities::tmux_html_candidate())
++    }
++
+     pub(crate) async fn read_model_snapshot(
+         &self,
+         source: ThreadId,
+diff --git a/codex-rs/tui/src/sidebar_file/linux.rs b/codex-rs/tui/src/sidebar_file/linux.rs
+index d2b09fe903d060afdeedaa456aa56bc92e408b9b..6f940ecd55fa7fd50113791d1be468446e39cf38 100644
+--- a/codex-rs/tui/src/sidebar_file/linux.rs
++++ b/codex-rs/tui/src/sidebar_file/linux.rs
+@@ -93,12 +93,70 @@ impl GuardedFile {
+     }
+ }
+ 
++async fn guarded_file(
++    path: &PathUri,
++    expected: LocalFile,
++    permit: OwnedSemaphorePermit,
++) -> Result<(GuardedFile, OwnedSemaphorePermit), &'static str> {
++    let path = path.to_abs_path().map_err(|_| UNAVAILABLE)?;
++    // A stalled mount must not hold up Tokio shutdown. Keep the sole permit
++    // on the detached worker even if the caller times out and drops the receiver.
++    let (tx, rx) = oneshot::channel();
++    std::thread::Builder::new()
++        .spawn(move || {
++            let _ =
++                tx.send(GuardedFile::open(path.as_path(), expected).map(|guard| (guard, permit)));
++        })
++        .map_err(|_| UNAVAILABLE)?;
++    rx.await.map_err(|_| UNAVAILABLE)?
++}
++
++// The portal may show a chooser even with an HTML default. Keep the descriptor
++// and watches alive while the desktop helper resolves the original file URL.
++// The handler can reopen that path later, so this is a local click action only.
++async fn open_tmux_html(
++    path: &PathUri,
++    expected: LocalFile,
++    permit: OwnedSemaphorePermit,
++) -> Result<(), &'static str> {
++    use std::process::Stdio;
++
++    const FAILED: &str = "Cannot open HTML file";
++    let program = codex_utils_path::linux_system_executable("xdg-open").ok_or(FAILED)?;
++    let search_path = codex_utils_path::system_path().map_err(|_| FAILED)?;
++    let native = path.to_abs_path().map_err(|_| FAILED)?;
++    let url = url::Url::from_file_path(native.as_path()).map_err(|_| FAILED)?;
++    let (guard, _permit) = guarded_file(path, expected, permit).await?;
++    let changes = AsyncFd::new(guard.changes).map_err(|_| MONITORING)?;
++    let mut command = tokio::process::Command::new(program);
++    command
++        .arg(url.as_str())
++        .current_dir("/")
++        .env("PATH", search_path)
++        .env_remove("BROWSER")
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::null())
++        .kill_on_drop(true);
++    tokio::select! {
++        biased;
++        _ = changes.readable() => Err(CHANGED),
++        result = async { command.status().await } => match result {
++            Ok(status) if status.success() => Ok(()),
++            _ => Err(FAILED),
++        }
++    }
++}
++
+ pub(crate) async fn perform(
+     expected: LocalFile,
+     action: Action,
+     path: &PathUri,
+     permit: OwnedSemaphorePermit,
+ ) -> Result<(), &'static str> {
++    if action == Action::OpenBrowser && crate::terminal_capabilities::tmux_html_candidate() {
++        return open_tmux_html(path, expected, permit).await;
++    }
+     let address = zbus::Address::session().map_err(|_| UNAVAILABLE)?;
+     if !matches!(address.transport(), zbus::address::Transport::Unix(_)) {
+         return Err(UNAVAILABLE);
+@@ -148,17 +206,7 @@ pub(crate) async fn perform(
+         }
+         Action::Open => return Err("Cannot open this file"),
+     };
+-    let path = path.to_abs_path().map_err(|_| UNAVAILABLE)?;
+-    // A stalled mount must not hold up Tokio shutdown. Keep the sole permit
+-    // on the detached worker even if the caller times out and drops the receiver.
+-    let (tx, rx) = oneshot::channel();
+-    std::thread::Builder::new()
+-        .spawn(move || {
+-            let _ =
+-                tx.send(GuardedFile::open(path.as_path(), expected).map(|guard| (guard, permit)));
+-        })
+-        .map_err(|_| UNAVAILABLE)?;
+-    let (guard, permit) = rx.await.map_err(|_| UNAVAILABLE)??;
++    let (guard, permit) = guarded_file(path, expected, permit).await?;
+     let changes = AsyncFd::new(guard.changes).map_err(|_| MONITORING)?;
+     let mut messages = MessageStream::from(&bus);
+     let args = ("", Fd::from(&guard.file), options);
+diff --git a/codex-rs/tui/src/sidebar_file/linux_tests.rs b/codex-rs/tui/src/sidebar_file/linux_tests.rs
+index b41b86feb9cfcd82e5b30b96a5eb11655780f6de..a721f69071db31c815f953ae0067f23e0f531b68 100644
+--- a/codex-rs/tui/src/sidebar_file/linux_tests.rs
++++ b/codex-rs/tui/src/sidebar_file/linux_tests.rs
+@@ -79,3 +79,20 @@ async fn moving_a_resolved_ancestor_invalidates_the_guard_but_sibling_edits_do_n
+     assert_eq!(std::fs::read_to_string(path)?, "replacement");
+     Ok(())
+ }
++
++#[test]
++fn tmux_html_routes_plain_links_only() {
++    use crate::markdown_render::sidebar_file_link;
++    use crate::sidebar_file::transcript_action;
++
++    for (target, expected) in [
++        ("./report.HTML", Some(Action::OpenBrowser)),
++        ("./report.htm", Some(Action::OpenBrowser)),
++        ("./report.html#L2", None),
++        ("./report.html.txt", None),
++        ("./report.md", None),
++    ] {
++        let link = sidebar_file_link(target).expect("file link");
++        assert_eq!(transcript_action(&link, true), expected, "{target}");
++    }
++}
+diff --git a/codex-rs/tui/src/terminal_capabilities.rs b/codex-rs/tui/src/terminal_capabilities.rs
+index df2f0a8e09da1d3e41bd760d4b22affc439e6330..0e29a746f8e17e560d3711a7148d3fd26644f005 100644
+--- a/codex-rs/tui/src/terminal_capabilities.rs
++++ b/codex-rs/tui/src/terminal_capabilities.rs
+@@ -99,6 +99,25 @@ fn direct_file_session(terminal: &TerminalInfo) -> bool {
+         && is_direct_terminal(terminal, std::env::var("TERM").ok().as_deref())
+ }
+ 
++/// Only transcript HTML is eligible. Check the attached client again at handoff.
++pub(crate) fn tmux_html_candidate() -> bool {
++    cfg!(target_os = "linux")
++        && tmux_transport()
++        && std::io::stdin().is_terminal()
++        && direct_stdout()
++        && !is_wsl_session()
++        && !terminal_info().is_vscode_dev_container()
++        && !is_ssh_session()
++        && !attachable_session()
++        && !zellij_session()
++        && ["SSH_CLIENT", "MOSH_IP", "REX_SERVER"]
++            .iter()
++            .all(|key| std::env::var_os(key).is_none())
++}
++
++#[cfg(target_os = "linux")]
++pub(crate) use tmux::local_html_client;
++
+ fn attachable_session() -> bool {
+     std::env::var("HERDR_ENV").is_ok_and(|value| value == "1")
+         || std::env::var_os("HC_TERMINAL_ID").is_some_and(|value| !value.is_empty())
+diff --git a/codex-rs/tui/src/terminal_capabilities/tmux.rs b/codex-rs/tui/src/terminal_capabilities/tmux.rs
+index 5e172308feffac5d71b8cba25200d67af15fe1a7..cbd18862c140f47322ce871b1ef2b7061afedf23 100644
+--- a/codex-rs/tui/src/terminal_capabilities/tmux.rs
++++ b/codex-rs/tui/src/terminal_capabilities/tmux.rs
+@@ -47,6 +47,11 @@ fn command() -> Option<Command> {
+     Some(command)
+ }
+ 
++#[cfg(target_os = "linux")]
++mod html;
++#[cfg(target_os = "linux")]
++pub(crate) use html::local_html_client;
++
+ // Without a pane ID or a tty on stdin, tmux defaults to the most recently
+ // active session. TMUX contains the socket, server PID and containing session ID.
+ fn target() -> Option<String> {
+diff --git a/codex-rs/tui/src/terminal_capabilities/tmux/html.rs b/codex-rs/tui/src/terminal_capabilities/tmux/html.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2528253162bafb4946d87fa5d130a42269f0eac3
+--- /dev/null
++++ b/codex-rs/tui/src/terminal_capabilities/tmux/html.rs
+@@ -0,0 +1,98 @@
++//! A tmux pane can outlive its original client. Check the current attachment
++//! for each HTML click, leaving ambiguous cases to the sidebar.
++use super::command;
++use super::command_stdout_before_deadline;
++use std::time::Duration;
++use std::time::Instant;
++
++pub(crate) fn local_html_client() -> Option<()> {
++    let pane = std::env::var("TMUX_PANE").ok()?;
++    pane.strip_prefix('%')?.parse::<u32>().ok()?;
++    let mut probe = command()?;
++    probe.args([
++        "list-clients",
++        "-t",
++        &pane,
++        "-F",
++        "#{client_pid} #{pane_id} #{window_linked} #{session_grouped} #{client_control_mode} #{session_attached}",
++    ]);
++    let output =
++        command_stdout_before_deadline(&mut probe, Instant::now() + Duration::from_millis(250))?;
++    let pid = single_client(std::str::from_utf8(&output).ok()?, &pane)?;
++    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
++    let session = std::env::var("XDG_SESSION_ID").ok()?;
++    let display = std::env::var("DISPLAY").unwrap_or_default();
++    let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
++    same_desktop(&env, &session, &display, &wayland).then_some(())
++}
++
++fn single_client(output: &str, pane: &str) -> Option<u32> {
++    let (pid, flags) = output.trim_end().split_once(' ')?;
++    (flags == format!("{pane} 0 0 0 1")).then_some(())?;
++    pid.parse().ok()
++}
++
++fn same_desktop(env: &[u8], session: &str, display: &str, wayland: &str) -> bool {
++    let get = |key: &str| {
++        env.split(|b| *b == 0)
++            .find_map(|entry| entry.strip_prefix(key.as_bytes()))
++    };
++    !session.is_empty()
++        && (display.starts_with(':') || !wayland.is_empty())
++        && get("XDG_SESSION_ID=") == Some(session.as_bytes())
++        && get("DISPLAY=").unwrap_or_default() == display.as_bytes()
++        && get("WAYLAND_DISPLAY=").unwrap_or_default() == wayland.as_bytes()
++        && [
++            "SSH_CLIENT=",
++            "SSH_CONNECTION=",
++            "SSH_TTY=",
++            "MOSH_IP=",
++            "TMUX=",
++            "STY=",
++            "ZELLIJ=",
++            "REX_SERVER=",
++        ]
++        .iter()
++        .all(|key| get(key).is_none())
++}
++
++#[test]
++fn tmux_html_requires_one_local_client() {
++    assert_eq!(single_client("42 %1 0 0 0 1\n", "%1"), Some(42));
++    for output in [
++        "",
++        "42 %2 0 0 0 1",
++        "42 %1 1 0 0 1",
++        "42 %1 0 1 0 1",
++        "42 %1 0 0 1 1",
++        "42 %1 0 0 0 2",
++        "42 %1 0 0 0 1\n43 %1 0 0 0 1",
++    ] {
++        assert_eq!(single_client(output, "%1"), None);
++    }
++    let local = b"XDG_SESSION_ID=1\0DISPLAY=:0\0";
++    assert!(same_desktop(local, "1", ":0", ""));
++    assert!(same_desktop(
++        b"XDG_SESSION_ID=1\0WAYLAND_DISPLAY=wayland-0",
++        "1",
++        "",
++        "wayland-0"
++    ));
++    assert!(!same_desktop(local, "2", ":0", ""));
++    assert!(!same_desktop(local, "1", ":1", ""));
++    assert!(!same_desktop(b"XDG_SESSION_ID=1", "1", "", ""));
++    for marker in [
++        "SSH_TTY=x",
++        "SSH_CONNECTION=x",
++        "SSH_CLIENT=x",
++        "MOSH_IP=x",
++        "TMUX=x",
++    ] {
++        assert!(!same_desktop(
++            &[local.as_slice(), marker.as_bytes()].concat(),
++            "1",
++            ":0",
++            ""
++        ));
++    }
++}
