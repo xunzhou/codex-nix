@@ -1,0 +1,753 @@
+diff --git a/codex-rs/tui/src/app/owned_transcript.rs b/codex-rs/tui/src/app/owned_transcript.rs
+index 9f47924446324737663fe7af6d7bc0bf899641b5..cae4dfa6563924172a471423ad34a249f604a9f8 100644
+--- a/codex-rs/tui/src/app/owned_transcript.rs
++++ b/codex-rs/tui/src/app/owned_transcript.rs
+@@ -501,7 +501,17 @@ impl App {
+         if !conversation_available || hint_focus.is_active() {
+             prepared.hint_focus = HintFocus::Inactive;
+         }
+-        let sidebar_image_protocol = self.preview_image_protocol(tui);
++        let mut sidebar_image_protocol = self.preview_image_protocol(tui);
++        let mut sidebar_cell_size = self.thread_views.current().transcript_view.cell_size;
++        // The transcript skips cell measurement when its own protocol is unavailable.
++        let fit_sixel = sidebar_image_protocol.is_none() && tui.sidebar_sixel();
++        if fit_sixel
++            && self.conversation_frame.panel_area().is_some()
++            && let Some(size) = crate::tui::image_cells::terminal_cell_size()
++        {
++            sidebar_image_protocol = Some(crate::pets::ImageProtocol::Sixel);
++            sidebar_cell_size = Some(size);
++        }
+         let sidebar_motion =
+             MotionMode::from_animations_enabled(self.local_settings.tui.animations);
+         let hover_mouse = self.hover_pointer(tui, tui.link_hover.mouse);
+@@ -645,7 +655,8 @@ impl App {
+                                     .divider_drag
+                                     .is_some_and(super::side_pane::DividerDrag::is_live_preview),
+                                 image_protocol: sidebar_image_protocol,
+-                                cell_size: self.thread_views.current().transcript_view.cell_size,
++                                fit_sixel,
++                                cell_size: sidebar_cell_size,
+                             },
+                         ) && hint_focus.is_active()
+                         {
+diff --git a/codex-rs/tui/src/app/sidebar_document.rs b/codex-rs/tui/src/app/sidebar_document.rs
+index 9f3d0d2512c1e5d37d518b4bbf98f6863d64a63f..3602b9836fbb0feac73ff6f49b9f64b1d8f728cb 100644
+--- a/codex-rs/tui/src/app/sidebar_document.rs
++++ b/codex-rs/tui/src/app/sidebar_document.rs
+@@ -126,6 +126,7 @@ pub(super) struct DocumentRenderOptions<'a> {
+     pub(super) resize_hint: Option<&'a str>,
+     pub(super) hint_focus: HintFocus,
+     pub(super) image_protocol: Option<ImageProtocol>,
++    pub(super) fit_sixel: bool,
+     pub(super) cell_size: Option<(u32, u32)>,
+ }
+ 
+@@ -450,6 +451,7 @@ impl Document {
+             hint_focus,
+             resize_preview,
+             image_protocol,
++            fit_sixel,
+             cell_size,
+         } = options;
+         self.path_actions.begin_frame(frames);
+@@ -546,6 +548,7 @@ impl Document {
+                     body,
+                     buf,
+                     image_protocol,
++                    fit_sixel,
+                     cell_size,
+                     |area, buf| image_actions::paint(area, buf, actions),
+                 ));
+@@ -783,7 +786,8 @@ impl App {
+         self.sidebar_mut().desktop_click = None;
+         // Sixel can learn cell dimensions on a later resize. The sidebar owns
+         // that repaint, so route by protocol even before the first measurement.
+-        let images = !cfg!(windows) && self.transcript_view.image_protocol.is_some();
++        let images = !cfg!(windows)
++            && (self.transcript_view.image_protocol.is_some() || tui.sidebar_sixel());
+         let original = AppServerPath::from_app_server(link.path.clone());
+         if let Some(action) = crate::sidebar_file::transcript_action(&link, images)
+             && let Some(cwd) = self.terminal_file_link_workspace(source)
+diff --git a/codex-rs/tui/src/custom_terminal.rs b/codex-rs/tui/src/custom_terminal.rs
+index e2088cee354c752d9b8d559f8d36fbd1be47a902..c6a82b4b3a520a42169104badbe3b1bbc6a2111d 100644
+--- a/codex-rs/tui/src/custom_terminal.rs
++++ b/codex-rs/tui/src/custom_terminal.rs
+@@ -148,6 +148,8 @@ where
+ {
+     /// The backend used to interface with the terminal
+     backend: B,
++    pub(crate) sidebar_sixel: bool,
++    sidebar_sixel_bytes: Vec<u8>,
+     pub(crate) virtual_image_base: Option<u32>,
+     pub(crate) bidi_layout: bool,
+     pub(crate) ambiguous_width: crate::width::AmbiguousWidth,
+@@ -243,6 +245,8 @@ where
+     ) -> Self {
+         Self {
+             backend,
++            sidebar_sixel: false,
++            sidebar_sixel_bytes: Vec::new(),
+             virtual_image_base: None,
+             bidi_layout: false,
+             ambiguous_width: crate::width::AmbiguousWidth::Narrow,
+@@ -479,6 +483,14 @@ where
+ 
+         // A text clear, focus highlight, or full repaint can erase an otherwise stable image.
+         let updates = diff_buffers(self.previous_buffer(), self.current_buffer());
++        // Only an exact retained placement (same raster, area and crop) may
++        // reuse encoded cursor coordinates. Never cache multiple placements.
++        let single_sixel = self.sidebar_sixel
++            && images.len() == 1
++            && images[0].image.protocol == crate::pets::ImageProtocol::Sixel;
++        if !single_sixel || images[0].terminal_id.is_none() {
++            self.sidebar_sixel_bytes.clear();
++        }
+         let mut redraw = Vec::new();
+         let mut next_id = first_id;
+         for index in 0..images.len() {
+@@ -495,6 +507,14 @@ where
+                 next_id += 1;
+             } else if !moved.contains(&index)
+                 && updates.iter().any(|update| match update {
++                    // tmux can repaint entire rows even for changes in the
++                    // conversation to the left of the sidebar.
++                    DrawCommand::Put { y, .. } | DrawCommand::ClearToEnd { y, .. }
++                        if self.sidebar_sixel
++                            && image.image.protocol == crate::pets::ImageProtocol::Sixel =>
++                    {
++                        (image.area.y..image.area.bottom()).contains(y)
++                    }
+                     DrawCommand::Put { x, y, .. } => image.area.contains((*x, *y).into()),
+                     DrawCommand::ClearToEnd { x, y } => {
+                         (image.area.y..image.area.bottom()).contains(y) && *x < image.area.right()
+@@ -533,6 +553,50 @@ where
+             } else {
+                 crate::pets::KittyPlacement::Cursor(id)
+             };
++            // tmux can replay cleared cells over a Sixel sent inside a synchronized frame.
++            // Commit the text first, then resume synchronization for the cursor and overlays.
++            let native_sixel =
++                self.sidebar_sixel && placement.image.protocol == crate::pets::ImageProtocol::Sixel;
++            if native_sixel {
++                queue!(self.backend, crossterm::terminal::EndSynchronizedUpdate)?;
++                if !single_sixel || self.sidebar_sixel_bytes.is_empty() {
++                    let mut encoded = Vec::new();
++                    // tmux retains only a small number of images across a refresh.
++                    // Pack several cell rows together, retrying shorter strips only
++                    // when the encoded DCS would exceed its default 1 MiB limit.
++                    let rows = (126 / placement.image.cell_height.max(1)).max(1) as u16;
++                    let mut area = placement.area;
++                    while area.y < placement.area.bottom() {
++                        area.height = rows.min(placement.area.bottom() - area.y);
++                        let offset = usize::from(area.y - placement.area.y);
++                        let start = encoded.len();
++                        loop {
++                            placement
++                                .image
++                                .draw(
++                                    &mut encoded,
++                                    area,
++                                    placement.first_row + offset,
++                                    kitty_placement,
++                                )
++                                .map_err(io::Error::other)?;
++                            if encoded.len() - start < 1024 * 1024 || area.height == 1 {
++                                break;
++                            }
++                            encoded.truncate(start);
++                            area.height = area.height.div_ceil(2);
++                        }
++                        area.y += area.height;
++                    }
++                    self.sidebar_sixel_bytes = encoded;
++                }
++                self.backend.write_all(&self.sidebar_sixel_bytes)?;
++                if !single_sixel {
++                    self.sidebar_sixel_bytes.clear();
++                }
++                queue!(self.backend, crossterm::terminal::BeginSynchronizedUpdate)?;
++                continue;
++            }
+             placement.file = placement
+                 .image
+                 .draw(
+@@ -1192,6 +1256,79 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn wezterm_sixel_follows_synchronized_text() {
++        use crate::pets::ImageProtocol;
++        use crate::transcript_image::ImagePlacement;
++        use crate::transcript_image::TranscriptImage;
++        use std::sync::Arc;
++
++        let mut terminal =
++            Terminal::with_options(CaptureBackend::new(/*width*/ 40, /*height*/ 12)).unwrap();
++        let size = terminal.last_known_screen_size;
++        terminal.set_viewport_area(size.into());
++        let raster = Arc::new(TranscriptImage {
++            protocol: ImageProtocol::Sixel,
++            survives_history_insertion: ImageProtocol::Sixel.survives_history_insertion(),
++            columns: 2,
++            rows: 4,
++            pixels: image::RgbaImage::from_pixel(16, 168, image::Rgba([10, 110, 200, 255])),
++            cell_width: 8,
++            cell_height: 42,
++        });
++        let fixed = ImagePlacement {
++            image: Arc::clone(&raster),
++            area: Rect::new(
++                /*x*/ 2, /*y*/ 2, /*width*/ 2, /*height*/ 4,
++            ),
++            first_row: 0,
++            file: None,
++            terminal_id: None,
++        };
++        terminal.sidebar_sixel = true;
++        let mut retained = Vec::new();
++        terminal
++            .draw_with_size(size, &mut retained, |frame| {
++                frame.image_placements.push(fixed.registration());
++            })
++            .unwrap();
++        let output = terminal.backend().output();
++        let (before, after) = output.split_once("\x1bP9;1;0q").expect("native Sixel");
++        assert!(before.contains("\x1b[?2026l"));
++        assert!(after.contains("\"1;1;16;126"));
++        assert!(after.contains("\x1b[6;3H\x1bP9;1;0q\"1;1;16;42"));
++        assert!(after.contains("\x1b[?2026h"));
++
++        // Model a transcript scroll beside the sidebar, then close the preview.
++        terminal
++            .draw_with_size(size, &mut retained, |frame| {
++                frame.buffer[(0, 3)].set_symbol("Z");
++                frame.image_placements.push(fixed.registration());
++            })
++            .unwrap();
++        let scrolled = terminal.backend().output();
++        let diff = &scrolled[output.len()..];
++        let (_, right) = diff.split_once('Z').expect("changed transcript cell");
++        let (_, pixels) = right.split_once("\x1b[?2026l").expect("commit text first");
++        assert!(pixels.starts_with(std::str::from_utf8(&terminal.sidebar_sixel_bytes).unwrap()));
++        assert_eq!(pixels.matches("\x1bP9;1;0q").count(), 2);
++
++        terminal
++            .draw_with_size(size, &mut retained, |frame| {
++                frame.buffer[(0, 3)].set_symbol("Z");
++                frame.buffer[(0, 9)].set_symbol("X");
++                frame.image_placements.push(fixed);
++            })
++            .unwrap();
++        assert!(!terminal.backend().output()[scrolled.len()..].contains("\x1bP9;1;0q"));
++        terminal
++            .draw_with_size(size, &mut retained, |_| {})
++            .unwrap();
++        let closed = terminal.backend().output();
++        assert!(!closed[scrolled.len()..].contains("\x1b[?2026l"));
++        assert!(retained.is_empty());
++    }
++
+     #[test]
+     fn native_kitty_moves_an_image_without_resending_other_visible_images() {
+         use crate::pets::ImageProtocol;
+diff --git a/codex-rs/tui/src/pets/sixel.rs b/codex-rs/tui/src/pets/sixel.rs
+index f82998f49c51d3276b576369f844f840d542306e..b949f22ce89553fe3d5c854399ec12cd66841c9f 100644
+--- a/codex-rs/tui/src/pets/sixel.rs
++++ b/codex-rs/tui/src/pets/sixel.rs
+@@ -48,94 +48,56 @@ fn write_pixels(
+     palette: &Palette,
+ ) -> Result<()> {
+     let band_count = height.div_ceil(SIXEL_BAND_HEIGHT);
++    // Build each color plane in one pass over the six rows. Rescanning
++    // every pixel for every active color is costly for sidebar-sized images.
++    let mut planes = vec![Vec::<u8>::new(); PALETTE_COLOR_COUNT];
++    let stride = width as usize;
+     for band_index in 0..band_count {
+         let band_top = band_index * SIXEL_BAND_HEIGHT;
+-        let colors = active_colors_for_band(rgba, width, height, band_top, palette)?;
+-        for (position, color_index) in colors.iter().enumerate() {
+-            output.extend_from_slice(format!("#{color_index}").as_bytes());
++        for y in band_top..height.min(band_top + SIXEL_BAND_HEIGHT) {
++            let start = y as usize * stride * 4;
++            let row = &rgba[start..start + stride * 4];
++            for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
++                if pixel[3] < TRANSPARENT_ALPHA_THRESHOLD {
++                    continue;
++                }
++                let index = rgb332_index(pixel[0], pixel[1], pixel[2]);
++                let plane = &mut planes[usize::from(index)];
++                if plane.is_empty() {
++                    plane.resize(stride, 0);
++                }
++                plane[x] |= 1 << (y - band_top);
++            }
++        }
++        let mut emitted = false;
++        for index in palette.indices() {
++            let plane = &mut planes[usize::from(index)];
++            if plane.is_empty() {
++                continue;
++            }
++            if emitted {
++                output.push(b'$');
++            }
++            emitted = true;
++            output.extend_from_slice(format!("#{index}").as_bytes());
+             let mut run_char = None;
+             let mut run_len = 0usize;
+-            for x in 0..width {
+-                let data = sixel_data_for_column(rgba, width, height, band_top, x, *color_index)?;
+-                push_run(&mut run_char, &mut run_len, output, data);
++            for &mask in plane.iter() {
++                push_run(&mut run_char, &mut run_len, output, b'?' + mask);
+             }
+             flush_run(&mut run_char, &mut run_len, output);
+-            if position + 1 < colors.len() {
+-                output.push(b'$');
+-            }
++            plane.clear();
+         }
+-
+         if band_index + 1 < band_count {
+-            if colors.is_empty() {
+-                output.push(b'-');
+-            } else {
+-                output.extend_from_slice(b"$-");
++            if emitted {
++                output.push(b'$');
+             }
++            output.push(b'-');
+         }
+     }
+-
+     Ok(())
+ }
+ 
+-fn active_colors_for_band(
+-    rgba: &[u8],
+-    width: u32,
+-    height: u32,
+-    band_top: u32,
+-    palette: &Palette,
+-) -> Result<Vec<u8>> {
+-    let mut active = [false; PALETTE_COLOR_COUNT];
+-    for y in band_top..height.min(band_top + SIXEL_BAND_HEIGHT) {
+-        for x in 0..width {
+-            if let Some(color_index) = color_index_at(rgba, width, x, y)? {
+-                active[usize::from(color_index)] = true;
+-            }
+-        }
+-    }
+-
+-    Ok(palette
+-        .indices()
+-        .filter(|color_index| active[usize::from(*color_index)])
+-        .collect())
+-}
+-
+-fn sixel_data_for_column(
+-    rgba: &[u8],
+-    width: u32,
+-    height: u32,
+-    band_top: u32,
+-    x: u32,
+-    color_index: u8,
+-) -> Result<u8> {
+-    let mut mask = 0u8;
+-    for bit in 0..SIXEL_BAND_HEIGHT {
+-        let y = band_top + bit;
+-        if y >= height {
+-            continue;
+-        }
+-
+-        if color_index_at(rgba, width, x, y)? == Some(color_index) {
+-            mask |= 1 << bit;
+-        }
+-    }
+-
+-    Ok(b'?' + mask)
+-}
+-
+-fn color_index_at(rgba: &[u8], width: u32, x: u32, y: u32) -> Result<Option<u8>> {
+-    let pixel_index = pixel_offset(width, x, y)?;
+-    let alpha = rgba[pixel_index + 3];
+-    if alpha < TRANSPARENT_ALPHA_THRESHOLD {
+-        return Ok(None);
+-    }
+-
+-    Ok(Some(rgb332_index(
+-        rgba[pixel_index],
+-        rgba[pixel_index + 1],
+-        rgba[pixel_index + 2],
+-    )))
+-}
+-
+ fn push_run(run_char: &mut Option<u8>, run_len: &mut usize, output: &mut Vec<u8>, byte: u8) {
+     match *run_char {
+         Some(current) if current == byte => {
+@@ -163,17 +125,6 @@ fn flush_run(run_char: &mut Option<u8>, run_len: &mut usize, output: &mut Vec<u8
+     *run_len = 0;
+ }
+ 
+-fn pixel_offset(width: u32, x: u32, y: u32) -> Result<usize> {
+-    let pixel_index = u64::from(y)
+-        .checked_mul(u64::from(width))
+-        .and_then(|row| row.checked_add(u64::from(x)))
+-        .context("sixel pixel index overflow")?;
+-    let byte_index = pixel_index
+-        .checked_mul(4)
+-        .context("sixel byte index overflow")?;
+-    usize::try_from(byte_index).context("sixel byte index does not fit usize")
+-}
+-
+ fn pixel_count(width: u32, height: u32) -> Result<usize> {
+     let count = u64::from(width)
+         .checked_mul(u64::from(height))
+diff --git a/codex-rs/tui/src/sidebar_image.rs b/codex-rs/tui/src/sidebar_image.rs
+index 270e25fecb6aad02c68b8dca9c5b6ecef22c0c74..b5cca2e8129d4fb51efd73ddf85286e474d91448 100644
+--- a/codex-rs/tui/src/sidebar_image.rs
++++ b/codex-rs/tui/src/sidebar_image.rs
+@@ -56,8 +56,19 @@ fn supported_format(format: ImageFormat) -> bool {
+     )
+ }
+ 
++const MAX_SIXEL_EDGE: u32 = 2048;
++
+ impl SidebarImage {
+     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
++        Self::decode_for_sidebar(bytes, crate::tui::fullscreen_sidebar_sixel())
++    }
++
++    fn decode_for_sidebar(bytes: &[u8], fit_sixel: bool) -> Result<Self> {
++        let edge = if fit_sixel {
++            MAX_SIXEL_EDGE
++        } else {
++            MAX_PREVIEW_EDGE
++        };
+         let format = image::guess_format(bytes)
+             .ok()
+             .filter(|format| supported_format(*format))
+@@ -71,8 +82,8 @@ impl SidebarImage {
+                 format.extensions_str()[0].to_ascii_uppercase()
+             ),
+             source_size: (width, height),
+-            raster: if image.width() > MAX_PREVIEW_EDGE || image.height() > MAX_PREVIEW_EDGE {
+-                image.thumbnail(MAX_PREVIEW_EDGE, MAX_PREVIEW_EDGE)
++            raster: if image.width() > edge || image.height() > edge {
++                image.thumbnail(edge, edge)
+             } else {
+                 image
+             },
+@@ -85,6 +96,7 @@ impl SidebarImage {
+         area: Rect,
+         buf: &mut Buffer,
+         protocol: Option<ImageProtocol>,
++        fit_sixel: bool,
+         cell_size: Option<(u32, u32)>,
+         paint_unavailable: impl FnOnce(Rect, &mut Buffer),
+     ) -> Option<ImagePlacement> {
+@@ -118,6 +130,9 @@ impl SidebarImage {
+         };
+         let (width, height) = self.source_size;
+         let (max_width, max_height) = match protocol {
++            // Native tmux Sixel paints physical pixels. Bound both axes even if a
++            // terminal reports implausibly large cells, and never enlarge the source.
++            ImageProtocol::Sixel if fit_sixel => (MAX_SIXEL_EDGE, MAX_SIXEL_EDGE),
+             ImageProtocol::Sixel => (160, 80),
+             ImageProtocol::Kitty | ImageProtocol::KittyLocalFile => (width, height),
+         };
+@@ -136,13 +151,23 @@ impl SidebarImage {
+                 && image.columns == columns
+                 && image.rows == rows
+         }) {
+-            let pixels = self
+-                .raster
+-                .thumbnail(
+-                    pixel_width.min(self.raster.width()),
+-                    pixel_height.min(self.raster.height()),
+-                )
+-                .to_rgba8();
++            let pixels = if fit_sixel && protocol == ImageProtocol::Sixel {
++                // Unlike Kitty, Sixel cannot stretch the cached thumbnail to its placement.
++                if self.raster.width() == pixel_width && self.raster.height() == pixel_height {
++                    self.raster.to_rgba8()
++                } else {
++                    self.raster
++                        .thumbnail_exact(pixel_width, pixel_height)
++                        .into_rgba8()
++                }
++            } else {
++                self.raster
++                    .thumbnail(
++                        pixel_width.min(self.raster.width()),
++                        pixel_height.min(self.raster.height()),
++                    )
++                    .into_rgba8()
++            };
+             self.fitted = Some(Arc::new(TranscriptImage {
+                 protocol,
+                 survives_history_insertion,
+diff --git a/codex-rs/tui/src/sidebar_image_tests.rs b/codex-rs/tui/src/sidebar_image_tests.rs
+index 9cd16500ede40588c7b17682812931f90d11d64c..4a3cfc42e9d1c194fbe569707e23ed42fc562d6d 100644
+--- a/codex-rs/tui/src/sidebar_image_tests.rs
++++ b/codex-rs/tui/src/sidebar_image_tests.rs
+@@ -68,6 +68,7 @@ fn sidebar_sends_pixels_directly_even_on_file_based_terminals() {
+                 area,
+                 &mut Buffer::empty(area),
+                 Some(protocol),
++                /*fit_sixel*/ false,
+                 Some((8, 16)),
+                 |_, _| panic!("a supported protocol must render pixels"),
+             )
+@@ -88,3 +89,82 @@ fn sidebar_sends_pixels_directly_even_on_file_based_terminals() {
+         assert!(output.contains("iVBORw0KGgo"));
+     }
+ }
++
++#[test]
++fn wezterm_sixel_sidebar_requires_cell_size_and_writes_native_pixels() {
++    let mut bytes = Vec::new();
++    JpegEncoder::new(&mut bytes)
++        .encode_image(&RgbImage::new(150, 78))
++        .unwrap();
++    let mut preview = SidebarImage::decode(&bytes).unwrap();
++    let area = Rect::new(0, 0, 24, 8);
++    let mut buffer = Buffer::empty(area);
++    let protocol = Some(ImageProtocol::Sixel);
++    let mut unavailable = false;
++    assert!(
++        preview
++            .paint(area, &mut buffer, protocol, true, None, |_, _| {
++                unavailable = true
++            })
++            .is_none()
++    );
++    assert!(unavailable);
++    let placement = preview
++        .paint(area, &mut buffer, protocol, true, Some((19, 42)), |_, _| {
++            panic!("expected a Sixel preview")
++        })
++        .unwrap();
++    assert_eq!(placement.area, Rect::new(8, 3, 8, 2));
++    let mut output = Vec::new();
++    let file = placement
++        .image
++        .draw(
++            &mut output,
++            placement.area,
++            placement.first_row,
++            KittyPlacement::Cursor(1),
++        )
++        .unwrap();
++    assert!(file.is_none());
++    let output = String::from_utf8(output).unwrap();
++    assert!(output.contains("\x1bP9;1;0q\"1;1;150;78"));
++    assert!(!output.contains("\x1bPtmux;"));
++}
++
++#[test]
++fn wezterm_sixel_fits_screenshots_to_sidebar_and_resizes() {
++    let mut bytes = std::io::Cursor::new(Vec::new());
++    RgbImage::new(1800, 1000)
++        .write_to(&mut bytes, image::ImageFormat::Png)
++        .unwrap();
++    let mut preview =
++        SidebarImage::decode_for_sidebar(bytes.get_ref(), /*fit_sixel*/ true).unwrap();
++    assert_eq!(
++        (preview.raster.width(), preview.raster.height()),
++        (1800, 1000)
++    );
++    for (width, height, fit, expected) in [
++        (46, 40, true, (874, 486)),
++        (23, 40, true, (437, 243)),
++        (46, 7, true, (378, 210)),
++        (98, 45, true, (1800, 1000)),
++        (100, 80, true, (1800, 1000)),
++        (46, 40, false, (144, 80)),
++    ] {
++        let area = Rect::new(0, 0, width, height);
++        let placement = preview
++            .paint(
++                area,
++                &mut Buffer::empty(area),
++                Some(ImageProtocol::Sixel),
++                fit,
++                Some((19, 42)),
++                |_, _| panic!("expected preview"),
++            )
++            .unwrap();
++        assert_eq!(placement.image.pixels.dimensions(), expected);
++        assert_eq!(placement.area.width, expected.0.div_ceil(19) as u16);
++        assert_eq!(placement.area.height, expected.1.div_ceil(42) as u16);
++        assert!(placement.area.bottom() < area.bottom());
++    }
++}
+diff --git a/codex-rs/tui/src/terminal_capabilities.rs b/codex-rs/tui/src/terminal_capabilities.rs
+index df2f0a8e09da1d3e41bd760d4b22affc439e6330..e0ab3f41fcf1e4efd1acab283e83216bd6486741 100644
+--- a/codex-rs/tui/src/terminal_capabilities.rs
++++ b/codex-rs/tui/src/terminal_capabilities.rs
+@@ -125,9 +125,18 @@ pub(crate) fn escaped_dcs(command: &str) -> String {
+ pub(crate) struct SessionCapabilities {
+     pub(crate) mouse_capture: MouseCapture,
+     virtual_image_base: Option<u32>,
++    wezterm_sixel: bool,
+ }
+ 
+ impl SessionCapabilities {
++    pub(crate) fn sidebar_sixel(&self) -> bool {
++        self.wezterm_sixel
++            && tmux_transport()
++            && !zellij_session()
++            && !screen_active()
++            && !crossterm::style::Colored::ansi_color_disabled_memoized()
++    }
++
+     pub(crate) fn virtual_image_base(&self) -> Option<u32> {
+         if tmux_transport()
+             && !zellij_session()
+diff --git a/codex-rs/tui/src/terminal_capabilities/keyboard_modes.rs b/codex-rs/tui/src/terminal_capabilities/keyboard_modes.rs
+index 568024556847308a589039513dfef5cce3ecd114..0608d3ee25a1d21a4bbd863710550a7c52410e92 100644
+--- a/codex-rs/tui/src/terminal_capabilities/keyboard_modes.rs
++++ b/codex-rs/tui/src/terminal_capabilities/keyboard_modes.rs
+@@ -220,6 +220,7 @@ pub(crate) fn enable_keyboard_enhancement(writer: &mut impl Write) -> super::Ses
+     let tmux_options = super::tmux::options();
+     let capabilities = super::SessionCapabilities {
+         mouse_capture: tmux_options.mouse_capture,
++        wezterm_sixel: tmux_options.wezterm_sixel,
+         virtual_image_base: tmux_options.kitty_image_base,
+     };
+     if keyboard_enhancement_disabled() {
+diff --git a/codex-rs/tui/src/terminal_capabilities/tmux.rs b/codex-rs/tui/src/terminal_capabilities/tmux.rs
+index 5e172308feffac5d71b8cba25200d67af15fe1a7..c06284f687003b18a2bcb3c9cc6116f67726e060 100644
+--- a/codex-rs/tui/src/terminal_capabilities/tmux.rs
++++ b/codex-rs/tui/src/terminal_capabilities/tmux.rs
+@@ -93,6 +93,7 @@ pub(crate) fn sample_mouse(previous: MouseCapture) -> Option<MouseCapture> {
+ pub(super) struct Options {
+     pub(super) extended_keys_format: Option<String>,
+     pub(super) mouse_capture: MouseCapture,
++    pub(super) wezterm_sixel: bool,
+     pub(super) kitty_image_base: Option<u32>,
+ }
+ 
+@@ -128,7 +129,7 @@ pub(super) fn options() -> Options {
+ 
+ const OPTIONS_FORMAT: &str = concat!(
+     "#{extended-keys-format}\t#{mouse}\t#{allow-passthrough}\t",
+-    "#{client_termname}\t#{client_termtype}\t#{client_termfeatures}",
++    "#{client_termname}\t#{client_termtype}\t#{client_termfeatures}\t#{sixel_support}",
+ );
+ 
+ fn read_options(pane: Option<&str>, mut run: impl FnMut(&[&str]) -> Option<Vec<u8>>) -> Options {
+@@ -146,6 +147,12 @@ fn read_options(pane: Option<&str>, mut run: impl FnMut(&[&str]) -> Option<Vec<u
+         options.extended_keys_format =
+             (!format.trim().is_empty()).then(|| format.trim().to_owned());
+         options.mouse_capture = MouseCapture::parse(mouse).unwrap_or_default();
++        // Native Sixel is parsed by tmux itself. It needs no DCS passthrough.
++        if let Some((_, _, kind, features, support)) = fields.clone().next_tuple() {
++            options.wezterm_sixel = kind.starts_with("WezTerm ")
++                && support == "1"
++                && features.split(',').any(|feature| feature == "sixel");
++        }
+         // tmux drops uploads from hidden panes unless passthrough is set to all.
+         if let Some(("all", term, kind, features)) = fields.next_tuple()
+             && (matches!(term, "xterm-ghostty" | "xterm-kitty")
+diff --git a/codex-rs/tui/src/terminal_capabilities/tmux_tests.rs b/codex-rs/tui/src/terminal_capabilities/tmux_tests.rs
+index b0d85ccab0d5dbc5cf2ce6d801d23baf1bcf3c90..e59c61ca72eabf8cf028d93cd722bc40ef207245 100644
+--- a/codex-rs/tui/src/terminal_capabilities/tmux_tests.rs
++++ b/codex-rs/tui/src/terminal_capabilities/tmux_tests.rs
+@@ -101,6 +101,7 @@ fn input_probe_targets_the_containing_pane_and_only_disables_confirmed_mouse_off
+             Options {
+                 extended_keys_format: Some("csi-u".to_owned()),
+                 mouse_capture,
++                wezterm_sixel: false,
+                 kitty_image_base: Some(0x80_2a00),
+             }
+         );
+@@ -111,6 +112,26 @@ fn input_probe_targets_the_containing_pane_and_only_disables_confirmed_mouse_off
+     }
+ }
+ 
++#[test]
++fn wezterm_sixel_requires_both_tmux_and_client_support() {
++    for (kind, features, support, expected) in [
++        ("WezTerm 1.0", "RGB,sixel,title", "1", true),
++        ("WezTerm 1.0", "RGB,sixel", "0", false),
++        ("WezTerm 1.0", "RGB,sixel", "", false),
++        ("WezTerm 1.0", "RGB,nosixel", "1", false),
++        ("other", "RGB,sixel", "1", false),
++    ] {
++        let options = read_options(Some("%4"), |_| {
++            Some(
++                format!("csi-u\ton\ton\txterm-256color\t{kind}\t{features}\t{support}\n")
++                    .into_bytes(),
++            )
++        });
++        assert_eq!(options.wezterm_sixel, expected);
++        assert_eq!(options.kitty_image_base, None);
++    }
++}
++
+ #[test]
+ fn visible_only_passthrough_disables_kitty_previews() {
+     let options = read_options(Some("%42"), |_| {
+diff --git a/codex-rs/tui/src/tui.rs b/codex-rs/tui/src/tui.rs
+index 72d7e01753dd6bb1353178899e6a8618d7972cd7..8a8bd5a8f015e51e85e34b30cd1be4a4a4363b5f 100644
+--- a/codex-rs/tui/src/tui.rs
++++ b/codex-rs/tui/src/tui.rs
+@@ -615,6 +615,7 @@ pub(crate) fn init() -> Result<InitializedTerminal> {
+     let implicit_bidi = None;
+     tui.bidi_layout = terminal_capabilities::needs_bidi_layout(implicit_bidi);
+     tui.ambiguous_width = terminal_capabilities::ambiguous_width();
++    tui.sidebar_sixel = session.sidebar_sixel();
+     tui.virtual_image_base = session.virtual_image_base();
+     let stderr_guard = terminal_stderr::TerminalStderrGuard::install()?;
+     let initialized_terminal = InitializedTerminal {
+@@ -721,6 +722,13 @@ impl MouseCapture {
+     }
+ }
+ 
++// Background sidebar decoders need the raster budget before the first paint.
++static FULLSCREEN_SIDEBAR_SIXEL: AtomicBool = AtomicBool::new(false);
++
++pub(crate) fn fullscreen_sidebar_sixel() -> bool {
++    FULLSCREEN_SIDEBAR_SIXEL.load(Ordering::Relaxed)
++}
++
+ // Zero denotes scrollback mode or a pane without Kitty passthrough.
+ static FULLSCREEN_VIRTUAL_IMAGE_BASE: AtomicU32 = AtomicU32::new(0);
+ 
+@@ -880,6 +888,7 @@ impl Tui {
+ 
+     fn record_owned_screen(&mut self, owned: bool) {
+         self.owned_screen = owned;
++        FULLSCREEN_SIDEBAR_SIXEL.store(owned && self.sidebar_sixel(), Ordering::Relaxed);
+         FULLSCREEN_VIRTUAL_IMAGE_BASE.store(
+             if owned {
+                 self.terminal.virtual_image_base.unwrap_or_default()
+@@ -931,6 +940,12 @@ impl Tui {
+         Ok(())
+     }
+ 
++    pub(crate) fn sidebar_sixel(&self) -> bool {
++        self.terminal.sidebar_sixel
++            && self.probed_kitty_graphics.is_none()
++            && self.is_owned_screen()
++    }
++
+     /// Whether the session owns the screen, including while temporarily yielding to an editor.
+     pub fn is_owned_screen(&self) -> bool {
+         self.transcript_mode().is_owned()
+diff --git a/codex-rs/tui/src/tui/inline_image_history_tests.rs b/codex-rs/tui/src/tui/inline_image_history_tests.rs
+index d8c4bb94c67f391ac87879353edf6dd59a1b023a..e2e16758f45dd2b4c6b9d69d8f3062b76dffbff9 100644
+--- a/codex-rs/tui/src/tui/inline_image_history_tests.rs
++++ b/codex-rs/tui/src/tui/inline_image_history_tests.rs
+@@ -225,6 +225,7 @@ fn iterm2_sidebar_preview_is_erased_before_history_and_redrawn_from_memory() {
+             viewport,
+             &mut ratatui::buffer::Buffer::empty(viewport),
+             Some(ImageProtocol::KittyLocalFile),
++            /*fit_sixel*/ false,
+             Some((8, 16)),
+             |_, _| panic!("a supported protocol must render pixels"),
+         )

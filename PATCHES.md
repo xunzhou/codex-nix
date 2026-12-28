@@ -15,6 +15,7 @@ upstream moves the code. A clean replay alone cannot establish equivalence.
 | `draft-stash` | F5 stores up to five drafts in memory. Restore newest first from an empty composer, preserving cursor, pastes, mentions and attachments. Never evict on overflow. |
 | `relevant-details` | F6 cycles Compact, Relevant and Full from the configured initial view. Relevant retains failures, edits, approvals and the last successful non-exploration command with output. |
 | `model-options` | `/model previous` swaps the last two model and effort choices. `/model once` affects one regular prompt, supports cancellation and restores after completion or interruption. Steering does not consume it. |
+| `wezterm-sixel` | Fullscreen sidebar images in WezTerm use native tmux Sixel only with server and client support and measured cell dimensions. Fit the available cells up to 2048 pixels per edge without enlarging small images. Split large transfers at cell boundaries. Flush synchronized text before sending pixels. Replay cached pixels when transcript changes share rows with the preview. Invalidate the cache on placement changes and leave unrelated rows alone. Preserve Kitty placement rules, pets and transcript behavior. |
 | `build-identity` | `-V` prints the base CLI version. `--version` adds `(codex-nix)`. Keep the upstream help text. `/status` reports the running local build and flags detected executable replacement on Linux. |
 
 ## Port and retire
