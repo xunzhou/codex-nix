@@ -136,6 +136,18 @@ previous_permission_mode = "alt-shift-p"
 </details>
 
 <details>
+<summary>Image previews in WezTerm and tmux</summary>
+
+Open an image in the fullscreen Codex sidebar. The preview uses native Sixel
+when tmux reports Sixel support for both the server and the attached WezTerm
+client and supplies pixel dimensions. No passthrough change is needed.
+Previews fit the sidebar, preserve the original proportions, and resize with
+the pane. Scrolling the conversation keeps the preview visible. The longest
+edge is limited to 2048 pixels or the source size, whichever is smaller.
+
+</details>
+
+<details>
 <summary>F5 — stash a prompt or restore the last draft</summary>
 
 Press **F5** with a draft to set it aside. Ask a side question, then press
