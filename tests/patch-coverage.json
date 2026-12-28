@@ -46,5 +46,9 @@
     "codex-tui::previous_model_replays_the_prior_effort_and_swaps_back",
     "codex-tui::one_turn_selection_survives_empty_input_and_restores_after_admission",
     "codex-tui::once_rejects_invalid_settings_and_can_be_cancelled"
+  ],
+  "tmux-html.patch": [
+    "codex-tui::tmux_html_routes_plain_links_only",
+    "codex-tui::tmux_html_requires_one_local_client"
   ]
 }

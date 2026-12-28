@@ -17,6 +17,7 @@ upstream moves the code. A clean replay alone cannot establish equivalence.
 | `model-options` | `/model previous` swaps the last two model and effort choices. `/model once` affects one regular prompt, supports cancellation and restores after completion or interruption. Steering does not consume it. |
 | `wezterm-sixel` | Fullscreen sidebar images in WezTerm use native tmux Sixel only with server and client support and measured cell dimensions. Fit the available cells up to 2048 pixels per edge without enlarging small images. Split large transfers at cell boundaries. Flush synchronized text before sending pixels. Replay cached pixels when transcript changes share rows with the preview. Invalidate the cache on placement changes and leave unrelated rows alone. Preserve Kitty placement rules, pets and transcript behavior. |
 | `build-identity` | `-V` prints the base CLI version. `--version` adds `(codex-nix)`. Keep the upstream help text. `/status` reports the running local build and flags detected executable replacement on Linux. |
+| `tmux-html` | On Linux, plain HTML transcript clicks in a single local tmux client use the system `xdg-open` with a guarded file URL. Keep location links, other file types, remote or ambiguous sessions and failed handoffs on their original paths. |
 
 ## Port and retire
 

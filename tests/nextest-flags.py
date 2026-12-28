@@ -17,7 +17,7 @@ SELECTORS = ('esc', 'escape_closes', 'backtrack_esc', 'vim_escape_recovery',
              'palette_refresh', 'hook_status_reflows', 'running_hooks_fit',
              'compaction_status', 'usage_notice', 'add_dir_confirmation', 'external_editor_reference',
              'stash_restores', 'previous_model_replays', 'one_turn_selection',
-             'wezterm_sixel', 'once_rejects', 'relevant_details_keep', 'browsing_requires_fresh_escape')
+             'wezterm_sixel', 'once_rejects', 'relevant_details_keep', 'tmux_html_', 'browsing_requires_fresh_escape')
 
 
 def attributes_for(attribute):
